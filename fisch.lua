@@ -872,13 +872,16 @@ local function sellInvoke(remote)
 	if not remote then return false, "nil" end
 	local ok, err = pcall(function()
 		if remote:IsA("RemoteFunction") then
-			remote:InvokeServer(unlua())
+			return remote:InvokeServer(unlua())
 		elseif remote:IsA("RemoteEvent") then
 			remote:FireServer(unlua())
 		elseif type(remote.InvokeServer) == "function" then
-			remote:InvokeServer()
+			return remote:InvokeServer()
+		else
+			return false
 		end
 	end)
+	if ok and err == false then return false, "request declined" end
 	return ok, err
 end
 
@@ -927,16 +930,17 @@ local function sellTargets(kind)
 	return list
 end
 
-local function doSell(kind)
+local function sendSale(kind)
 	local targets = sellTargets(kind)
 	if #targets == 0 then
-		state.lastError = "no sell remote found"
-		notify("sell: no remote found")
+		state.lastError = "Selling is unavailable."
+		notify("Selling is unavailable.")
 		return false
 	end
 	local sent, lastErr = 0, nil
 	for i = 1, #targets do
 		local ok, err = sellInvoke(targets[i])
+		if not state.alive then return false end
 		if ok then sent = sent + 1 else lastErr = err end
 	end
 	if sent == 0 then
@@ -944,11 +948,30 @@ local function doSell(kind)
 		notify("sell: rejected")
 		return false
 	end
-	state.lastError = ""
+	state.lastError = lastErr and ("Some requests failed: " .. tostring(lastErr)) or ""
 	state.sells = state.sells + 1
 	state.lastSell = os.clock()
-	notify(string.format("sold (%s) via %d remote%s", kind, sent, sent == 1 and "" or "s"))
+	notify("Sell " .. kind .. " requested. Sale unconfirmed.")
 	return true
+end
+
+-- Count batches with a dispatched request, never inventory changes.
+local pendingSales, saleStatus, saleSequence = 0, "", 0
+local function doSell(kind)
+	if not state.alive then return false end
+	pendingSales = pendingSales + 1
+	saleSequence = saleSequence + 1
+	local id = saleSequence
+	local ok, result = pcall(sendSale, kind)
+	pendingSales = pendingSales - 1
+	if not state.alive then return false end
+	if not ok then state.lastError = tostring(result) end
+	if id == saleSequence then
+		local outcome = ok and result and "sent, unconfirmed"
+			or (state.lastError == "Selling is unavailable." and "unavailable" or "failed")
+		saleStatus = "Sell " .. kind .. " " .. outcome
+	end
+	return ok and result or false
 end
 
 local function sellAll() return doSell("all") end
@@ -1013,16 +1036,51 @@ end
 -- ======================================================================
 -- UI (draggable header, low-churn refresh)
 -- ======================================================================
-local ROWS = {
-	{ key = "autoFish", label = "Auto fish", hotkey = "F" },
-	{ key = "autoShake", label = "Auto shake", hotkey = "G" },
-	{ key = "equipRod", label = "Equip rod", hotkey = "H" },
-	{ key = "bobberEsp", label = "Bobber ESP", hotkey = "J" },
-	{ key = "speed", label = "Speed boost", hotkey = "K" },
+local rgb = Color3.fromRGB
+local C = {
+	bg = rgb(22,25,30), card = rgb(32,36,43), line = rgb(50,56,65),
+	button = rgb(43,49,58), badge = rgb(58,65,76), off = rgb(78,86,99),
+	text = rgb(242,245,248), muted = rgb(178,188,201), accent = rgb(103,218,193),
+	danger = rgb(255,143,146), dangerBg = rgb(60,36,42),
 }
+local WIDTH, HEADER, GAP, ROW = 412, 54, 14, 48
+local ROWS = {
+	{"autoFish", "Auto Fish", "F", "Run the fishing cycle"},
+	{"autoShake", "Auto Shake", "G", "Respond to shake prompts"},
+	{"equipRod", "Equip Rod", "H", "Equip before casting"},
+	{"bobberEsp", "Bobber ESP", "J", "Highlight the bobber"},
+	{"speed", "Speed Boost", "K", "Boost movement and jump"},
+}
+local refreshUi, setArmed, setOption, unload, probe, dragInput
+local function minimize()
+	local ui = state.ui
+	if not ui then return end
+	dragInput = nil
+	ui.hidden = not ui.hidden
+	ui.panel.Visible = not ui.hidden
+	ui.restore.Visible = ui.hidden
+end
 
-local refreshRows, refreshUi, setArmed, setOption
-local dragState = { active = false, offsetX = 0, offsetY = 0 }
+local actions = {
+	[Enum.KeyCode.RightShift] = minimize,
+	[Enum.KeyCode.End] = function() unload() end,
+	[Enum.KeyCode.F10] = function() probe() end,
+	[Enum.KeyCode.L] = sellAll,
+	[Enum.KeyCode.P] = sellHeld,
+}
+for _, row in ipairs(ROWS) do
+	local key = row[1]
+	actions[Enum.KeyCode[row[3]]] = function() setOption(key, not CFG[key]) end
+end
+
+local function dispatch(action)
+	if not state.alive then return end
+	local ok, err = pcall(action)
+	if not state.alive then return end
+	if not ok then state.lastError = tostring(err) end
+	refreshUi()
+end
+
 
 local function guiParent()
 	if type(gethui) == "function" then
@@ -1036,68 +1094,50 @@ local function guiParent()
 	return nil
 end
 
-local function refreshRows()
-	local ui = state.ui
-	if not ui then return end
-	for i = 1, #ROWS do
-		local row = ROWS[i]
-		local btn = ui.rows[row.key]
-		local sw = ui.switches and ui.switches[row.key]
-		if btn then
-			local on = CFG[row.key] and true or false
-			if sw then
-				sw.target = on and 1 or 0
-				local trackColor = on and Color3.fromRGB(24, 58, 46) or Color3.fromRGB(22, 28, 37)
-				if sw.track.BackgroundColor3 ~= trackColor then sw.track.BackgroundColor3 = trackColor end
-				local strokeColor = on and Color3.fromRGB(58, 210, 140) or Color3.fromRGB(44, 56, 70)
-				if sw.stroke.Color ~= strokeColor then sw.stroke.Color = strokeColor end
-				local knobColor = on and Color3.fromRGB(120, 245, 180) or Color3.fromRGB(120, 134, 150)
-				if sw.knob.BackgroundColor3 ~= knobColor then sw.knob.BackgroundColor3 = knobColor end
-				if sw.state and sw.state.Text ~= (on and "ON" or "OFF") then
-					sw.state.Text = on and "ON" or "OFF"
-					sw.state.TextColor3 = on and Color3.fromRGB(120, 240, 180) or Color3.fromRGB(110, 124, 140)
-				end
-			end
-			if btn.BackgroundColor3 ~= (on and Color3.fromRGB(15, 25, 30) or Color3.fromRGB(14, 18, 25)) then
-				btn.BackgroundColor3 = on and Color3.fromRGB(15, 25, 30) or Color3.fromRGB(14, 18, 25)
-			end
+local function setText(label, value)
+	if label.Text ~= value then label.Text = value end
+end
+
+local function refreshRows(ui)
+	for key, sw in pairs(ui.switches) do
+		local on = CFG[key]
+		if sw.on ~= on then
+			sw.on = on
+			sw.caption.Text = on and "ON" or "OFF"
+			sw.caption.TextColor3 = on and C.accent or C.muted
+			sw.track.BackgroundColor3 = on and C.accent or C.off
+			sw.knob.BackgroundColor3 = on and C.bg or C.text
+			sw.knob.Position = UDim2.fromOffset(on and 19 or 3, 3)
 		end
 	end
 end
 
-local function statText(v)
-	v = tonumber(v) or 0
-	if v >= 1000000 then return string.format("%.1fm", v / 1000000) end
-	if v >= 10000 then return string.format("%.1fk", v / 1000) end
-	return tostring(v)
+refreshUi = function()
+	local ui = state.ui
+	if not state.alive or not ui or ui.hidden then return end
+	refreshRows(ui)
+	if ui.running ~= state.armed then
+		ui.running = state.armed
+		ui.mode.Text = state.armed and "Running" or "Paused"
+		ui.mode.TextColor3 = state.armed and C.accent or C.muted
+		ui.dot.BackgroundColor3 = ui.mode.TextColor3
+	end
+	setText(ui.stage, state.stage:gsub("^%l", string.upper))
+	for key, label in pairs(ui.stats) do
+		setText(label, tostring(state[key]))
+	end
+	setText(ui.sale, pendingSales > 0 and ("Pending (" .. pendingSales .. ")") or saleStatus)
+	local err = state.lastError
+	if ui.error ~= err then
+		ui.error = err
+		ui.message.TextColor3 = err == "" and C.muted or C.danger
+		setText(ui.message, err == "" and "No errors" or ("Latest error: " .. err:gsub("%s+", " ")))
+	end
 end
 
-function refreshUi(force)
-	local ui = state.ui
-	if not ui or not ui.gui then return end
-	local stage = tostring(state.stage)
-	if ui.stagePill and ui.stagePill.Text ~= stage then ui.stagePill.Text = stage end
-	local armed = state.armed and "running" or "paused"
-	if ui.armedLabel and ui.armedLabel.Text ~= armed then ui.armedLabel.Text = armed end
-	if ui.dot then
-		ui.dot.TextColor3 = state.armed and Color3.fromRGB(90, 235, 160) or Color3.fromRGB(110, 124, 140)
-	end
-	local vals = ui.statVals
-	if vals then
-		if vals.casts and vals.casts.Text ~= statText(state.casts) then vals.casts.Text = statText(state.casts) end
-		if vals.catches and vals.catches.Text ~= statText(state.catches) then vals.catches.Text = statText(state.catches) end
-		if vals.shakes and vals.shakes.Text ~= statText(state.shakes) then vals.shakes.Text = statText(state.shakes) end
-		if vals.sells and vals.sells.Text ~= statText(state.sells) then vals.sells.Text = statText(state.sells) end
-	end
-	if ui.errLabel then
-		local err = state.lastError ~= "" and state.lastError or "no errors"
-		if ui.errLabel.Text ~= err then ui.errLabel.Text = err end
-		ui.errLabel.TextColor3 = state.lastError ~= "" and Color3.fromRGB(255, 140, 140) or Color3.fromRGB(96, 110, 126)
-	end
-	if force then refreshRows() end
-end
 
 function setArmed(on)
+	if not state.alive then return end
 	CFG.autoFish = on and true or false
 	state.armed = CFG.autoFish
 	if state.armed then
@@ -1129,7 +1169,7 @@ function setArmed(on)
 			if state.workerRun == run then
 				state.stage = "idle"
 				mouseRelease()
-				refreshUi(true)
+				refreshUi()
 			end
 		end)
 		notify("auto fish ON")
@@ -1139,10 +1179,11 @@ function setArmed(on)
 		mouseRelease()
 		notify("auto fish off")
 	end
-	refreshUi(true)
+	refreshUi()
 end
 
 function setOption(key, value)
+	if not state.alive then return end
 	value = value and true or false
 	if key == "autoFish" then
 		setArmed(value)
@@ -1161,10 +1202,9 @@ function setOption(key, value)
 		applySpeed()
 	end
 	refreshRows()
-	refreshUi(false)
+	refreshUi()
 end
 
-local unload
 
 local function buildGui()
 	if state.gui then return end
@@ -1174,7 +1214,7 @@ local function buildGui()
 	local gui = Instance.new("ScreenGui")
 	gui.Name = "FischBench"
 	gui.ResetOnSpawn = false
-	gui.IgnoreGuiInset = true
+	gui.IgnoreGuiInset = false
 	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 	gui.DisplayOrder = 9999
 	local okParent = pcall(function() gui.Parent = parent end)
@@ -1187,471 +1227,195 @@ local function buildGui()
 		return
 	end
 
-	local C = {
-		bg = Color3.fromRGB(10, 13, 18),
-		card = Color3.fromRGB(14, 19, 26),
-		row = Color3.fromRGB(14, 18, 25),
-		rowOn = Color3.fromRGB(15, 26, 31),
-		stroke = Color3.fromRGB(34, 46, 60),
-		text = Color3.fromRGB(228, 238, 248),
-		dim = Color3.fromRGB(122, 138, 156),
-		accent = Color3.fromRGB(84, 214, 255),
-		green = Color3.fromRGB(96, 236, 166),
-		red = Color3.fromRGB(255, 118, 128),
-	}
-
-	local function corner(inst, r)
-		local c = Instance.new("UICorner")
-		c.CornerRadius = UDim.new(0, r)
-		c.Parent = inst
-		return c
-	end
-	local function strokeOn(inst, color, thickness, transparency)
-		local s = Instance.new("UIStroke")
-		s.Color = color
-		s.Thickness = thickness or 1
-		s.Transparency = transparency or 0
-		s.Parent = inst
-		return s
-	end
-	local function gradient(inst, from, to, rot)
-		pcall(function()
-			local g = Instance.new("UIGradient")
-			g.Color = ColorSequence.new(from, to)
-			g.Rotation = rot or 90
-			g.Parent = inst
-		end)
+	local function box(parent, class, name, x, y, w, h, color, radius)
+		local obj = Instance.new(class)
+		obj.Name = name
+		obj.Position = UDim2.fromOffset(x, y)
+		obj.Size = UDim2.fromOffset(w, h)
+		obj.BorderSizePixel = 0
+		if color then obj.BackgroundColor3 = color else obj.BackgroundTransparency = 1 end
+		if radius then
+			local corner = Instance.new("UICorner")
+			corner.CornerRadius = UDim.new(0, radius)
+			corner.Parent = obj
+		end
+		obj.Parent = parent
+		return obj
 	end
 
-	local panel = Instance.new("Frame")
-	panel.Name = "Panel"
-	panel.Size = UDim2.fromOffset(340, 448)
-	panel.Position = UDim2.new(1, -18, 1, -18)
-	panel.AnchorPoint = Vector2.new(1, 1)
-	panel.BackgroundColor3 = C.bg
-	panel.BackgroundTransparency = 0.03
-	panel.BorderSizePixel = 0
-	panel.ClipsDescendants = false
-	panel.Parent = gui
-	corner(panel, 14)
-	strokeOn(panel, C.stroke, 1, 0.15)
-	gradient(panel, Color3.fromRGB(16, 22, 30), Color3.fromRGB(8, 11, 15), 90)
-
-	-- accent hairline along the top edge
-	local accent = Instance.new("Frame")
-	accent.Name = "Accent"
-	accent.Size = UDim2.new(1, -28, 0, 2)
-	accent.Position = UDim2.fromOffset(14, 0)
-	accent.BackgroundColor3 = C.accent
-	accent.BorderSizePixel = 0
-	accent.ZIndex = 2
-	accent.Parent = panel
-	corner(accent, 2)
-	gradient(accent, Color3.fromRGB(84, 214, 255), Color3.fromRGB(96, 236, 166), 0)
-
-	-- logo tile
-	local logo = Instance.new("Frame")
-	logo.Name = "Logo"
-	logo.Size = UDim2.fromOffset(26, 26)
-	logo.Position = UDim2.fromOffset(14, 14)
-	logo.BackgroundColor3 = Color3.fromRGB(22, 40, 52)
-	logo.BorderSizePixel = 0
-	logo.Parent = panel
-	corner(logo, 8)
-	strokeOn(logo, Color3.fromRGB(58, 150, 180), 1, 0.2)
-	local logoText = Instance.new("TextLabel")
-	logoText.Size = UDim2.fromScale(1, 1)
-	logoText.BackgroundTransparency = 1
-	logoText.Font = Enum.Font.GothamBold
-	logoText.TextSize = 14
-	logoText.TextColor3 = C.accent
-	logoText.Text = "F"
-	logoText.Parent = logo
-
-	local title = Instance.new("TextLabel")
-	title.Size = UDim2.fromOffset(180, 18)
-	title.Position = UDim2.fromOffset(48, 12)
-	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
-	title.TextSize = 14
-	title.TextXAlignment = Enum.TextXAlignment.Left
-	title.TextColor3 = C.text
-	title.Text = "FISCH BENCH"
-	title.Parent = panel
-
-	local sub = Instance.new("TextLabel")
-	sub.Size = UDim2.fromOffset(180, 14)
-	sub.Position = UDim2.fromOffset(48, 29)
-	sub.BackgroundTransparency = 1
-	sub.Font = Enum.Font.Gotham
-	sub.TextSize = 9
-	sub.TextXAlignment = Enum.TextXAlignment.Left
-	sub.TextColor3 = C.dim
-	sub.Text = "input macro suite"
-	sub.Parent = panel
-
-	local verPill = Instance.new("Frame")
-	verPill.Size = UDim2.fromOffset(40, 18)
-	verPill.Position = UDim2.fromOffset(222, 14)
-	verPill.BackgroundColor3 = Color3.fromRGB(18, 30, 40)
-	verPill.BorderSizePixel = 0
-	verPill.Parent = panel
-	corner(verPill, 6)
-	local verText = Instance.new("TextLabel")
-	verText.Size = UDim2.fromScale(1, 1)
-	verText.BackgroundTransparency = 1
-	verText.Font = Enum.Font.GothamMedium
-	verText.TextSize = 9
-	verText.TextColor3 = C.accent
-	verText.Text = "v" .. VERSION
-	verText.Parent = verPill
-
-	local hideBtn = Instance.new("TextButton")
-	hideBtn.Name = "Hide"
-	hideBtn.Size = UDim2.fromOffset(28, 22)
-	hideBtn.Position = UDim2.fromOffset(298, 13)
-	hideBtn.BackgroundColor3 = Color3.fromRGB(20, 26, 34)
-	hideBtn.AutoButtonColor = false
-	hideBtn.BorderSizePixel = 0
-	hideBtn.Font = Enum.Font.GothamBold
-	hideBtn.TextSize = 12
-	hideBtn.TextColor3 = C.dim
-	hideBtn.Text = "-"
-	hideBtn.Parent = panel
-	corner(hideBtn, 6)
-	strokeOn(hideBtn, C.stroke, 1, 0.3)
-
-	-- transparent drag handle over the header
-	local drag = Instance.new("TextButton")
-	drag.Name = "DragHeader"
-	drag.Size = UDim2.new(1, -12, 0, 44)
-	drag.Position = UDim2.fromOffset(6, 6)
-	drag.BackgroundTransparency = 1
-	drag.Text = ""
-	drag.AutoButtonColor = false
-	drag.Parent = panel
-	drag.InputBegan:Connect(function(input)
-		local t = input and input.UserInputType
-		if t ~= Enum.UserInputType.MouseButton1 and t ~= Enum.UserInputType.Touch then return end
-		local ok, pos = pcall(function() return panel.AbsolutePosition end)
-		if not ok or not pos then return end
-		panel.AnchorPoint = Vector2.new(0, 0)
-		panel.Position = UDim2.fromOffset(pos.X, pos.Y)
-		dragState.active = true
-		dragState.offsetX = (input.Position and input.Position.X or pos.X) - pos.X
-		dragState.offsetY = (input.Position and input.Position.Y or pos.Y) - pos.Y
-	end)
-
-	-- status card
-	local card = Instance.new("Frame")
-	card.Name = "StatusCard"
-	card.Size = UDim2.new(1, -20, 0, 66)
-	card.Position = UDim2.fromOffset(10, 58)
-	card.BackgroundColor3 = C.card
-	card.BackgroundTransparency = 0.05
-	card.BorderSizePixel = 0
-	card.Parent = panel
-	corner(card, 10)
-	strokeOn(card, C.stroke, 1, 0.35)
-
-	local stagePill = Instance.new("Frame")
-	stagePill.Name = "StagePill"
-	stagePill.Size = UDim2.fromOffset(76, 18)
-	stagePill.Position = UDim2.fromOffset(10, 9)
-	stagePill.BackgroundColor3 = Color3.fromRGB(20, 34, 44)
-	stagePill.BorderSizePixel = 0
-	stagePill.Parent = card
-	corner(stagePill, 9)
-	local stageText = Instance.new("TextLabel")
-	stageText.Size = UDim2.fromScale(1, 1)
-	stageText.BackgroundTransparency = 1
-	stageText.Font = Enum.Font.GothamMedium
-	stageText.TextSize = 9
-	stageText.TextColor3 = C.accent
-	stageText.Text = "idle"
-	stageText.Parent = stagePill
-
-	local dot = Instance.new("TextLabel")
-	dot.Size = UDim2.fromOffset(14, 18)
-	dot.Position = UDim2.fromOffset(92, 9)
-	dot.BackgroundTransparency = 1
-	dot.Font = Enum.Font.GothamBold
-	dot.TextSize = 12
-	dot.TextColor3 = C.dim
-	dot.Text = "•"
-	dot.Parent = card
-
-	local armedLabel = Instance.new("TextLabel")
-	armedLabel.Size = UDim2.fromOffset(110, 18)
-	armedLabel.Position = UDim2.fromOffset(200, 9)
-	armedLabel.BackgroundTransparency = 1
-	armedLabel.Font = Enum.Font.GothamMedium
-	armedLabel.TextSize = 9
-	armedLabel.TextXAlignment = Enum.TextXAlignment.Right
-	armedLabel.TextColor3 = C.dim
-	armedLabel.Text = "paused"
-	armedLabel.Parent = card
-
-	local statVals = {}
-	local statDefs = {
-		{ key = "casts", label = "CASTS" },
-		{ key = "catches", label = "CATCHES" },
-		{ key = "shakes", label = "SHAKES" },
-		{ key = "sells", label = "SELLS" },
-	}
-	for i = 1, #statDefs do
-		local def = statDefs[i]
-		local cell = Instance.new("Frame")
-		cell.Name = "Stat_" .. def.key
-		cell.Size = UDim2.fromOffset(72, 30)
-		cell.Position = UDim2.fromOffset(8 + (i - 1) * 76, 31)
-		cell.BackgroundTransparency = 1
-		cell.Parent = card
-		local value = Instance.new("TextLabel")
-		value.Size = UDim2.new(1, 0, 0, 16)
-		value.BackgroundTransparency = 1
-		value.Font = Enum.Font.GothamBold
-		value.TextSize = 14
-		value.TextXAlignment = Enum.TextXAlignment.Left
-		value.TextColor3 = C.text
-		value.Text = "0"
-		value.Parent = cell
-		local cap = Instance.new("TextLabel")
-		cap.Size = UDim2.new(1, 0, 0, 12)
-		cap.Position = UDim2.fromOffset(0, 15)
-		cap.BackgroundTransparency = 1
-		cap.Font = Enum.Font.Gotham
-		cap.TextSize = 8
-		cap.TextXAlignment = Enum.TextXAlignment.Left
-		cap.TextColor3 = C.dim
-		cap.Text = def.label
-		cap.Parent = cell
-		statVals[def.key] = value
+	local function label(parent, text, x, y, w, h, size, color, bold, align)
+		local obj = box(parent, "TextLabel", "Label", x, y, w, h)
+		obj.Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham
+		obj.TextSize = size
+		obj.TextColor3 = color or C.text
+		obj.TextXAlignment = align or Enum.TextXAlignment.Left
+		obj.TextTruncate = Enum.TextTruncate.AtEnd
+		obj.Text = text
+		return obj
 	end
 
-	local rowMap, switches = {}, {}
-	for i = 1, #ROWS do
-		local row = ROWS[i]
-		local btn = Instance.new("TextButton")
-		btn.Name = "Row_" .. row.key
-		btn.Size = UDim2.new(1, -20, 0, 38)
-		btn.Position = UDim2.fromOffset(10, 132 + (i - 1) * 44)
-		btn.BackgroundColor3 = C.row
-		btn.BackgroundTransparency = 0.02
-		btn.AutoButtonColor = false
-		btn.BorderSizePixel = 0
-		btn.Text = ""
-		btn.Parent = panel
-		corner(btn, 9)
-		local rowStroke = strokeOn(btn, C.stroke, 1, 0.5)
-
-		local badge = Instance.new("Frame")
-		badge.Size = UDim2.fromOffset(22, 18)
-		badge.Position = UDim2.fromOffset(10, 10)
-		badge.BackgroundColor3 = Color3.fromRGB(20, 28, 38)
-		badge.BorderSizePixel = 0
-		badge.Parent = btn
-		corner(badge, 5)
-		local badgeText = Instance.new("TextLabel")
-		badgeText.Size = UDim2.fromScale(1, 1)
-		badgeText.BackgroundTransparency = 1
-		badgeText.Font = Enum.Font.GothamBold
-		badgeText.TextSize = 10
-		badgeText.TextColor3 = Color3.fromRGB(150, 176, 196)
-		badgeText.Text = row.hotkey
-		badgeText.Parent = badge
-
-		local label = Instance.new("TextLabel")
-		label.Size = UDim2.fromOffset(150, 20)
-		label.Position = UDim2.fromOffset(40, 9)
-		label.BackgroundTransparency = 1
-		label.Font = Enum.Font.GothamMedium
-		label.TextSize = 12
-		label.TextXAlignment = Enum.TextXAlignment.Left
-		label.TextColor3 = C.text
-		label.Text = row.label
-		label.Parent = btn
-
-		local state = Instance.new("TextLabel")
-		state.Size = UDim2.fromOffset(36, 18)
-		state.Position = UDim2.fromOffset(228, 10)
-		state.BackgroundTransparency = 1
-		state.Font = Enum.Font.GothamMedium
-		state.TextSize = 9
-		state.TextXAlignment = Enum.TextXAlignment.Right
-		state.TextColor3 = C.dim
-		state.Text = "OFF"
-		state.Parent = btn
-
-		local track = Instance.new("Frame")
-		track.Size = UDim2.fromOffset(36, 18)
-		track.Position = UDim2.fromOffset(272, 10)
-		track.BackgroundColor3 = Color3.fromRGB(22, 28, 37)
-		track.BorderSizePixel = 0
-		track.Parent = btn
-		corner(track, 9)
-		local trackStroke = strokeOn(track, Color3.fromRGB(44, 56, 70), 1, 0.1)
-		local knob = Instance.new("Frame")
-		knob.Size = UDim2.fromOffset(14, 14)
-		knob.Position = UDim2.fromOffset(2, 2)
-		knob.BackgroundColor3 = Color3.fromRGB(120, 134, 150)
-		knob.BorderSizePixel = 0
-		knob.Parent = track
-		corner(knob, 7)
-
-		btn.MouseButton1Click:Connect(function()
-			setOption(row.key, not CFG[row.key])
-		end)
-		btn.MouseEnter:Connect(function()
-			pcall(function() rowStroke.Transparency = 0.1 end)
-		end)
-		btn.MouseLeave:Connect(function()
-			pcall(function() rowStroke.Transparency = 0.5 end)
-		end)
-
-		rowMap[row.key] = btn
-		switches[row.key] = { track = track, knob = knob, stroke = trackStroke, state = state, cur = 0, target = 0 }
+	local center, right = Enum.TextXAlignment.Center, Enum.TextXAlignment.Right
+	local function button(parent, name, x, y, w, h, color, key)
+		local obj = box(parent, "TextButton", name, x, y, w, h, color, 8)
+		obj.Text = ""
+		local action = actions[Enum.KeyCode[key]]
+		track(obj.Activated:Connect(function() dispatch(action) end))
+		return obj
 	end
 
-	-- sell buttons
-	local function makeSellBtn(name, text, x, w, fn, tint, edge)
-		local b = Instance.new("TextButton")
-		b.Name = name
-		b.Size = UDim2.new(0, w, 0, 32)
-		b.Position = UDim2.fromOffset(x, 360)
-		b.BackgroundColor3 = tint
-		b.BackgroundTransparency = 0.05
-		b.AutoButtonColor = false
-		b.BorderSizePixel = 0
-		b.Font = Enum.Font.GothamMedium
-		b.TextSize = 11
-		b.TextColor3 = Color3.fromRGB(170, 232, 250)
-		b.Text = text
-		b.Parent = panel
-		corner(b, 8)
-		local st = strokeOn(b, edge, 1, 0.2)
-		b.MouseButton1Click:Connect(function() task.spawn(fn) end)
-		b.MouseEnter:Connect(function() pcall(function() st.Transparency = 0 end) end)
-		b.MouseLeave:Connect(function() pcall(function() st.Transparency = 0.2 end) end)
-		return b
+	local function badge(parent, key, x, y, w)
+		local chip = box(parent, "Frame", "Shortcut", x, y, w, 21, C.badge, 5)
+		label(chip, key, 0, 0, w, 21, 11, C.text, true, center)
 	end
-	local sellAllBtn = makeSellBtn("SellAll", "Sell all   [L]", 10, 156, sellAll, Color3.fromRGB(16, 38, 46), Color3.fromRGB(46, 140, 168))
-	local sellHeldBtn = makeSellBtn("SellHeld", "Sell held  [P]", 174, 156, sellHeld, Color3.fromRGB(16, 38, 46), Color3.fromRGB(46, 140, 168))
 
-	local termBtn = Instance.new("TextButton")
-	termBtn.Name = "Terminate"
-	termBtn.Size = UDim2.new(1, -20, 0, 26)
-	termBtn.Position = UDim2.fromOffset(10, 398)
-	termBtn.BackgroundColor3 = Color3.fromRGB(32, 15, 19)
-	termBtn.BackgroundTransparency = 0.02
-	termBtn.AutoButtonColor = false
-	termBtn.BorderSizePixel = 0
-	termBtn.Font = Enum.Font.GothamMedium
-	termBtn.TextSize = 11
-	termBtn.TextXAlignment = Enum.TextXAlignment.Left
-	termBtn.TextColor3 = C.red
-	termBtn.Text = "   Terminate cheat"
-	termBtn.Parent = panel
-	corner(termBtn, 8)
-	local termStroke = strokeOn(termBtn, Color3.fromRGB(88, 34, 44), 1, 0.15)
-	termBtn.MouseEnter:Connect(function() pcall(function() termStroke.Transparency = 0 end) end)
-	termBtn.MouseLeave:Connect(function() pcall(function() termStroke.Transparency = 0.15 end) end)
-	local termKey = Instance.new("TextLabel")
-	termKey.Size = UDim2.fromOffset(30, 26)
-	termKey.Position = UDim2.fromOffset(280, 0)
-	termKey.BackgroundTransparency = 1
-	termKey.Font = Enum.Font.GothamBold
-	termKey.TextSize = 9
-	termKey.TextXAlignment = Enum.TextXAlignment.Right
-	termKey.TextColor3 = Color3.fromRGB(150, 78, 88)
-	termKey.Text = "END"
-	termKey.Parent = termBtn
-	termBtn.MouseButton1Click:Connect(function()
-		log("terminate button pressed")
-		task.spawn(unload)
-	end)
+	local root = box(gui, "Frame", "Viewport", 0, 0, 0, 0)
+	root.Size = UDim2.fromScale(1, 1)
+	local panel = box(root, "Frame", "Dashboard", 0, 0, WIDTH, HEADER, C.bg, 14)
+	panel.Active = true
+	local scale = Instance.new("UIScale")
+	scale.Parent = panel
+	local ui = {gui = gui, panel = panel, hidden = false, switches = {}, stats = {}}
+	state.ui, state.gui = ui, gui
 
-	local errLabel = Instance.new("TextLabel")
-	errLabel.Size = UDim2.new(1, -28, 0, 12)
-	errLabel.Position = UDim2.fromOffset(14, 428)
-	errLabel.BackgroundTransparency = 1
-	errLabel.Font = Enum.Font.Gotham
-	errLabel.TextSize = 8
-	errLabel.TextXAlignment = Enum.TextXAlignment.Left
-	errLabel.TextColor3 = Color3.fromRGB(96, 110, 126)
-	errLabel.Text = "no errors"
-	errLabel.Parent = panel
+	-- The drag surface ends before the minimize button.
+	local grip = box(panel, "Frame", "Drag", 0, 0, WIDTH-108, HEADER)
+	grip.Active = true
+	for i = 0, 5 do
+		box(grip, "Frame", "Grip", 15 + i%2*5, 21 + math.floor(i/2)*5, 2, 2, C.muted)
+	end
+	label(grip, "FISCH BENCH", 34, 0, 120, HEADER, 16, C.text, true)
+	label(grip, "v" .. VERSION, 155, 0, 51, HEADER, 13, C.muted)
+	ui.dot = box(grip, "Frame", "Indicator", 216, 24, 7, 7, C.muted, 4)
+	ui.mode = label(grip, "", 231, 0, 72, HEADER, 13, C.muted, true)
+	local hide = button(panel, "Minimize", WIDTH-106, 11, 92, 32, C.button, "RightShift")
+	label(hide, "−  Minimize", 0, 0, 92, 32, 13, C.text, true, center)
+	ui.restore = button(root, "Restore", 0, 0, 250, 40, C.button, "RightShift")
+	label(ui.restore, "Restore Fisch   ·   Right Shift", 0, 0, 250, 40, 14, C.accent, true, center)
+	ui.restore.Visible = false
 
-	local footer = Instance.new("TextLabel")
-	footer.Size = UDim2.new(1, -28, 0, 12)
-	footer.Position = UDim2.fromOffset(14, 440)
-	footer.BackgroundTransparency = 1
-	footer.Font = Enum.Font.Gotham
-	footer.TextSize = 8
-	footer.TextXAlignment = Enum.TextXAlignment.Left
-	footer.TextColor3 = Color3.fromRGB(80, 92, 108)
-	footer.Text = "drag header to move  ·  RightShift hide  ·  F10 probe"
-	footer.Parent = panel
+	local body = box(panel, "ScrollingFrame", "Controls", 0, HEADER, WIDTH, 0)
+	body.ScrollBarThickness = 4
+	body.ScrollBarImageColor3 = C.muted
+	body.ScrollingDirection = Enum.ScrollingDirection.Y
+	body.Active = true
+	body.ClipsDescendants = true
+	local inner, y = WIDTH - GAP*2, 0
+	local function card(name, height)
+		local obj = box(body, "Frame", name, GAP, y, inner, height, C.card, 10)
+		y = y + height
+		return obj
+	end
+	local function heading(text)
+		label(body, text, GAP+2, y+3, inner, 30, 12, C.muted, true)
+		y = y + 33
+	end
 
-	hideBtn.MouseButton1Click:Connect(function()
-		state.ui.hidden = true
-		gui.Enabled = false
-	end)
+	local summary = card("Session", 88)
+	label(summary, "Stage", 14, 0, 54, 32, 13, C.muted)
+	ui.stage = label(summary, "", 70, 0, inner-84, 32, 14, C.accent, true, right)
+	box(summary, "Frame", "Rule", 14, 32, inner-28, 1, C.line)
+	local col = inner/4
+	for i, stat in ipairs({{"casts","Casts"}, {"catches","Est. catches"}, {"shakes","Shake sends"}, {"sells","Sell requests"}}) do
+		local x = (i-1)*col
+		ui.stats[stat[1]] = label(summary, "", x, 38, col, 23, 18, C.text, true, center)
+		label(summary, stat[2], x, 60, col, 20, 12, C.muted, false, center)
+	end
 
-	state.gui = gui
-	state.ui = {
-		gui = gui,
-		panel = panel,
-		stagePill = stageText,
-		armedLabel = armedLabel,
-		dot = dot,
-		statVals = statVals,
-		errLabel = errLabel,
-		rows = rowMap,
-		switches = switches,
-		terminate = termBtn,
-		sellAll = sellAllBtn,
-		sellHeld = sellHeldBtn,
-		hidden = false,
-	}
-	refreshUi(true)
+	local function toggles(title, first, count)
+		heading(title)
+		local group = card(title, count*ROW)
+		for i = first, first+count-1 do
+			local row, top = ROWS[i], (i-first)*ROW
+			local btn = button(group, row[1], 0, top, inner, ROW, C.card, row[3])
+			if top > 0 then box(btn, "Frame", "Rule", 14, 0, inner-28, 1, C.line) end
+			label(btn, row[2], 14, 5, 220, 21, 15, C.text, true)
+			label(btn, row[4], 14, 25, 226, 18, 12, C.muted)
+			badge(btn, row[3], inner-139, 14, 25)
+			local caption = label(btn, "", inner-105, 0, 45, ROW, 12, C.muted, true, right)
+			local rail = box(btn, "Frame", "Switch", inner-50, 14, 36, 20, C.off, 10)
+			local knob = box(rail, "Frame", "Knob", 3, 3, 14, 14, C.text, 7)
+			ui.switches[row[1]] = {caption = caption, track = rail, knob = knob}
+		end
+	end
+	toggles("AUTOMATION", 1, 3)
+	toggles("VISUALS & MOVEMENT", 4, 2)
+
+	local half = (inner-10)/2
+	local function action(name, text, key, second, danger)
+		local x = GAP + (second and half+10 or 0)
+		local obj = button(body, name, x, y, half, 38, danger and C.dangerBg or C.button, key)
+		label(obj, text, 13, 0, half-76, 38, 14, danger and C.danger or C.text, true)
+		badge(obj, key, half-52, 9, 40)
+	end
+	heading("SELLING")
+	ui.sale = label(body, "", 109, y-30, WIDTH-125, 30, 12, C.muted, false, right)
+	action("SellAll", "Sell All", "L")
+	action("SellHeld", "Sell Held", "P", true)
+	y = y + 38
+	heading("DIAGNOSTICS")
+	ui.message = label(body, "", GAP+2, y, inner-4, 46, 13, C.muted)
+	ui.message.TextWrapped = true
+	ui.message.TextYAlignment = Enum.TextYAlignment.Top
+	y = y + 50
+	action("Probe", "Probe", "F10")
+	action("Terminate", "Terminate", "End", true, true)
+	y = y + 38 + GAP
+	body.CanvasSize = UDim2.fromOffset(0, y)
+
+	-- Keep coordinates in safe-area pixels. Scale only on narrow screens.
+	local x, top, vw, vh, width, height, start, originX, originY
+	local function place(px, py)
+		x = clamp(px, 0, math.max(0, vw-width))
+		top = clamp(py, 0, math.max(0, vh-height))
+		panel.Position = UDim2.fromOffset(x, top)
+		ui.restore.Position = UDim2.fromOffset(math.min(x, math.max(0, vw-250)), math.min(top, math.max(0, vh-40)))
+	end
+	local function layout()
+		if not state.alive then return end
+		local size = root.AbsoluteSize
+		vw, vh = size.X, size.Y
+		if vw <= 0 or vh <= 0 then return end
+		dragInput = nil
+		local factor = math.min(1, vw/WIDTH, vh/(HEADER+ROW))
+		scale.Scale = factor
+		local visible = math.min(y, math.floor(vh/factor)-HEADER)
+		width, height = WIDTH*factor, (HEADER+visible)*factor
+		panel.Size = UDim2.fromOffset(WIDTH, HEADER+visible)
+		body.Size = UDim2.fromOffset(WIDTH, visible)
+		ui.restore.Size = UDim2.fromOffset(math.min(vw,250), math.min(vh,40))
+		ui.restore.Label.Size = UDim2.fromScale(1,1)
+		setText(ui.restore.Label, vw < 250 and "Restore" or "Restore Fisch   ·   Right Shift")
+		place(x or 24, top or math.floor((vh-height)/2))
+	end
+	track(root:GetPropertyChangedSignal("AbsoluteSize"):Connect(layout))
+	layout()
+	track(grip.InputBegan:Connect(function(input)
+		if not state.alive or ui.hidden or dragInput or not x then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput, start, originX, originY = input, input.Position, x, top
+		end
+	end))
+	track(UserInputService.InputChanged:Connect(function(input)
+		if not state.alive or not dragInput then return end
+		if dragInput.UserInputType == Enum.UserInputType.Touch then
+			if input ~= dragInput then return end
+		elseif input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+		place(originX + input.Position.X-start.X, originY + input.Position.Y-start.Y)
+	end))
+	track(UserInputService.InputEnded:Connect(function(input)
+		if input == dragInput then dragInput = nil end
+	end))
+	track(UserInputService.WindowFocusReleased:Connect(function() dragInput = nil end))
+	refreshUi()
 	log("panel mounted")
 end
 
--- drag move / release on the shared input service
-track(UserInputService.InputChanged:Connect(function(input)
-	if not dragState.active then return end
-	local t = input and input.UserInputType
-	if t ~= Enum.UserInputType.MouseMovement and t ~= Enum.UserInputType.Touch then return end
-	local ui = state.ui
-	if not (ui and ui.panel and ui.panel.Parent) then dragState.active = false; return end
-	local vp = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize
-	local vw = (vp and vp.X) or 1280
-	local vh = (vp and vp.Y) or 720
-	local p = input.Position
-	local px = (p and p.X or 0) - dragState.offsetX
-	local py = (p and p.Y or 0) - dragState.offsetY
-	local size = ui.panel.AbsoluteSize
-	local w = (size and size.X > 0) and size.X or 300
-	local h = (size and size.Y > 0) and size.Y or 272
-	px = clamp(px, 0, math.max(0, vw - w))
-	py = clamp(py, 0, math.max(0, vh - h))
-	ui.panel.AnchorPoint = Vector2.new(0, 0)
-	ui.panel.Position = UDim2.fromOffset(px, py)
-end))
 
-track(UserInputService.InputEnded:Connect(function(input)
-	if not dragState.active then return end
-	local t = input and input.UserInputType
-	if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
-		dragState.active = false
-	end
-end))
 
--- ======================================================================
 -- probe dump (F10)
 -- ======================================================================
-local function probe()
+probe = function()
+	if not state.alive then return end
 	log("--- probe ---")
 	log(string.format("place %s universe %s game %s", tostring(game.PlaceId), tostring(game.GameId), tostring(game.Name)))
 	local pg = playerGui()
@@ -1749,7 +1513,7 @@ unload = function()
 	state.armed = false
 	CFG.autoFish = false
 	state.workerRun = state.workerRun + 1
-	dragState.active = false
+	dragInput = nil
 	mouseRelease()
 	CFG.speed = false
 	applySpeed()
@@ -1772,65 +1536,22 @@ env.__fischBenchUnload = unload
 -- ======================================================================
 -- hotkeys, light refresh loop, boot
 -- ======================================================================
-local KEY_ACTIONS = {
-	[Enum.KeyCode.F] = function() setOption("autoFish", not CFG.autoFish) end,
-	[Enum.KeyCode.G] = function() setOption("autoShake", not CFG.autoShake) end,
-	[Enum.KeyCode.H] = function() setOption("equipRod", not CFG.equipRod) end,
-	[Enum.KeyCode.J] = function() setOption("bobberEsp", not CFG.bobberEsp) end,
-	[Enum.KeyCode.K] = function() setOption("speed", not CFG.speed) end,
-	[Enum.KeyCode.L] = function() sellAll() end,
-	[Enum.KeyCode.P] = function() sellHeld() end,
-	[Enum.KeyCode.F10] = function() probe() end,
-}
-
 track(UserInputService.InputBegan:Connect(function(input, processed)
-	if processed or not state.alive then return end
-	if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
-	local code = input.KeyCode
-	if code == Enum.KeyCode.RightShift then
-		if state.ui and state.ui.gui then
-			state.ui.hidden = not state.ui.hidden
-			state.ui.gui.Enabled = not state.ui.hidden
-		end
-		return
-	end
-	if code == Enum.KeyCode.End then
-		unload()
-		return
-	end
-	local action = KEY_ACTIONS[code]
-	if action then
-		local ok, err = pcall(action)
-		if not ok then state.lastError = tostring(err) end
-	end
+	if processed or not state.alive or input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+	if UserInputService:GetFocusedTextBox() then return end
+	local action = actions[input.KeyCode]
+	if action then dispatch(action) end
 end))
 
-local refreshAcc, espAcc, speedAcc, pulseT = 0, 0, 0, 0
+local refreshAcc, espAcc, speedAcc = 0, 0, 0
 track(RunService.RenderStepped:Connect(function(dt)
 	if not state.alive then return end
-	dt = tonumber(dt) or 0.016
 	refreshAcc = refreshAcc + dt
 	espAcc = espAcc + dt
 	speedAcc = speedAcc + dt
-	pulseT = pulseT + dt
-	local ui = state.ui
-	if ui and ui.switches then
-		local k = math.min(1, dt * 12)
-		for _, sw in pairs(ui.switches) do
-			if sw.cur ~= sw.target then
-				sw.cur = sw.cur + (sw.target - sw.cur) * k
-				if math.abs(sw.target - sw.cur) < 0.01 then sw.cur = sw.target end
-				sw.knob.Position = UDim2.fromOffset(2 + sw.cur * 18, 2)
-			end
-		end
-	end
-	if ui and ui.dot then
-		local t = 0.25 + 0.45 * math.abs(math.sin(pulseT * 2.6))
-		ui.dot.TextTransparency = state.armed and t or 0.65
-	end
 	if refreshAcc >= CFG.uiRefresh then
 		refreshAcc = 0
-		refreshUi(false)
+		refreshUi()
 	end
 	if espAcc >= CFG.espEvery then
 		espAcc = 0
@@ -1845,7 +1566,7 @@ end))
 buildGui()
 if CFG.equipRod then pcall(equipRod) end
 applySpeed()
-refreshUi(true)
+refreshUi()
 
 local api = {
 	CFG = CFG,

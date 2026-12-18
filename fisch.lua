@@ -11,7 +11,7 @@
 --
 -- Defaults: everything OFF at boot except Equip rod and Auto shake.
 
-local VERSION = "3.2 beta"
+local VERSION = "3.3 beta"
 local UNIVERSE_ID = 5750914919
 local PLACE_IDS = { [16732694052] = true }
 
@@ -1912,7 +1912,9 @@ end
 
 local function createExplorer(ctx)
     local E={esp=false,connections={},markers={},pins={},waypoint=nil,lastEvent="No sightings detected",status="Map ready"}
-    local mapGui, panel, canvas, hud, pointer, playerPin, eventLabel
+    local mapGui, panel, canvas, hud, pointer, playerPin, eventLabel, selectedLabel, locationList
+    local listButtons={}
+    local centerX,centerZ=0,0
     local markerPart, scanQueue, scanIndex, scanBusy=nil,{},1,false
     local extent=8000
     local islands={
@@ -1966,6 +1968,31 @@ local function createExplorer(ctx)
         label(billboard,"◆ "..record.name,UDim2.fromScale(0,0),UDim2.fromScale(1,1))
         E.status="Marked "..record.name
     end
+    function E.teleport()
+        if not E.waypoint then E.status="Select a map destination first";return false end
+        local character=ctx.player.Character
+        local root=ctx.root()
+        local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+        if not root or not humanoid or humanoid.Health<=0 then E.status="Waiting for your character";return false end
+        local target=E.waypoint.position
+        local ok,err=pcall(function()
+            local parameters=RaycastParams.new()
+            parameters.FilterType=Enum.RaycastFilterType.Exclude
+            parameters.FilterDescendantsInstances={character,markerPart}
+            parameters.IgnoreWater=false
+            local hit=ctx.workspace:Raycast(target+Vector3.new(0,100,0),Vector3.new(0,-220,0),parameters)
+            if hit then target=hit.Position end
+            ctx.stopTravel()
+            humanoid.Sit=false
+            task.wait(0.15)
+            if not root.Parent then error("Character changed during teleport") end
+            root.AssemblyLinearVelocity=Vector3.new(0,0,0)
+            root.AssemblyAngularVelocity=Vector3.new(0,0,0)
+            root.CFrame=CFrame.new(target+Vector3.new(0,5,0))
+        end)
+        E.status=ok and ("Moved to "..E.waypoint.name) or ("Teleport failed: "..tostring(err))
+        return ok
+    end
     local function resolveSighting(species,area)
         local wantedSpecies,wantedArea=normalize(species),normalize(area)
         local found
@@ -2004,13 +2031,14 @@ local function createExplorer(ctx)
         if ctx.player.Character and node:IsDescendantOf(ctx.player.Character) then return end
         local name=normalize(node.Name)
         local kind
-        if name:find("rod",1,true) and not name:find("bobber",1,true) then kind="Rod" end
+        local displayName=tostring(node.Name):lower()
+        if (displayName:match("%f[%a]rod$") or displayName:match("%f[%a]rods$"))
+            and not name:find("message",1,true) and not name:find("crafting",1,true) then kind="Rod" end
         for _,word in ipairs({"relic","baitcrate","treasurechest","fishradar","divinggear"}) do
             if name:find(word,1,true) then kind="Item" end
         end
         for _,entry in ipairs(islands) do if name==normalize(entry[1]) then kind="Island" end end
-        if node:IsA("Model") and node.Parent and
-            (normalize(node.Parent.Name)=="islands" or normalize(node.Parent.Name)=="map") then kind="Island" end
+        if node:IsA("Model") and node.Parent and normalize(node.Parent.Name)=="islands" then kind="Island" end
         if E.sighting and (name==normalize(E.sighting.species) or name==normalize(E.sighting.area)) then kind="Sighting" end
         if not kind then return end
         local part=node:IsA("BasePart") and node or node.PrimaryPart or node:FindFirstChildWhichIsA("BasePart",true)
@@ -2038,54 +2066,103 @@ local function createExplorer(ctx)
         if scanIndex>#scanQueue or scanIndex>6000 then scanBusy=false end
     end
     local function pinPosition(position)
-        return UDim2.fromScale(0.5+position.X/(extent*2),0.5+position.Z/(extent*2))
+        return UDim2.fromScale(0.5+(position.X-centerX)/(extent*2),0.5+(position.Z-centerZ)/(extent*2))
     end
     local function refreshPins()
         local count=0
-        for key,record in pairs(records) do
+        local sorted={}
+        for key,record in pairs(records) do sorted[#sorted+1]={key=key,record=record} end
+        table.sort(sorted,function(a,b)
+            if a.record.kind~=b.record.kind then return a.record.kind=="Island" or (b.record.kind~="Island" and a.record.kind<b.record.kind) end
+            return a.record.name<b.record.name
+        end)
+        for _,entry in ipairs(sorted) do
+            local key,record=entry.key,entry.record
             if count>=100 then break end
             count=count+1
             local pin=E.pins[key]
             if not pin then
-                pin=button(canvas,"",UDim2.fromScale(0,0),UDim2.fromOffset(72,26),function() E.mark(records[key]) end)
+                pin=button(canvas,"",UDim2.fromScale(0,0),UDim2.fromOffset(12,12),function() E.mark(records[key]) end)
                 pin.AnchorPoint=Vector2.new(0.5,0.5)
-                pin.TextSize=10
+                object("UICorner",pin,{CornerRadius=UDim.new(1,0)})
+                connect(pin.MouseEnter,function() if selectedLabel then selectedLabel.Text=record.name.." · "..record.kind end end)
                 E.pins[key]=pin
             end
-            pin.Text=(record.kind=="Island" and "● " or "◆ ")..record.name
+            pin.Text=""
+            pin.BackgroundColor3=record.kind=="Island" and Color3.fromRGB(118,179,211) or Color3.fromRGB(239,198,111)
             pin.Position=pinPosition(record.position)
-            pin.Visible=math.abs(record.position.X)<=extent and math.abs(record.position.Z)<=extent
+            pin.Visible=math.abs(record.position.X-centerX)<extent and math.abs(record.position.Z-centerZ)<extent
+            if locationList then
+                local item=listButtons[key]
+                if not item then
+                    item=button(locationList,record.name,UDim2.fromOffset(0,0),UDim2.new(1,-6,0,34),function() E.mark(records[key]) end)
+                    item.TextTruncate=Enum.TextTruncate.AtEnd
+                    item.TextXAlignment=Enum.TextXAlignment.Left
+                    item.TextSize=11
+                    listButtons[key]=item
+                end
+                item.Position=UDim2.fromOffset(0,(count-1)*38)
+                item.Text="  "..record.name
+            end
         end
+        if locationList then locationList.CanvasSize=UDim2.fromOffset(0,count*38) end
         for key,pin in pairs(E.pins) do if not records[key] then pin:Destroy();E.pins[key]=nil end end
+        for key,item in pairs(listButtons) do if not records[key] then item:Destroy();listButtons[key]=nil end end
     end
     function E.mount()
         if mapGui then return end
         local parent=ctx.gui() and ctx.gui().Parent
         if not parent then return end
         mapGui=object("ScreenGui",parent,{Name="FischExplorer",ResetOnSpawn=false,DisplayOrder=10000,IgnoreGuiInset=false})
-        panel=object("Frame",mapGui,{Size=UDim2.fromOffset(340,380),AnchorPoint=Vector2.new(1,1),
+        panel=object("Frame",mapGui,{Size=UDim2.fromOffset(520,458),AnchorPoint=Vector2.new(1,1),
             Position=UDim2.new(1,-12,1,-12),BackgroundColor3=Color3.fromRGB(19,31,43),BorderSizePixel=0})
-        label(panel,"ISLANDS & FINDS · M to hide",UDim2.fromOffset(8,0),UDim2.fromOffset(280,28))
-        button(panel,"−",UDim2.fromOffset(302,2),UDim2.fromOffset(32,24),function() panel.Visible=false end)
-        canvas=object("TextButton",panel,{Text="",AutoButtonColor=false,Size=UDim2.fromOffset(324,248),
-            Position=UDim2.fromOffset(8,30),BackgroundColor3=Color3.fromRGB(12,42,62),BorderSizePixel=0,ClipsDescendants=true})
+        object("UICorner",panel,{CornerRadius=UDim.new(0,14)})
+        local scale=object("UIScale",panel,{Scale=1})
+        local function resize()
+            local camera=ctx.workspace.CurrentCamera
+            if camera then scale.Scale=math.min(1,(camera.ViewportSize.X-24)/520,(camera.ViewportSize.Y-24)/458) end
+        end
+        resize()
+        local title=label(panel,"FISCH ATLAS",UDim2.fromOffset(16,6),UDim2.fromOffset(200,32))
+        title.TextSize=18;title.Font=Enum.Font.GothamBold;title.TextXAlignment=Enum.TextXAlignment.Left
+        label(panel,"M · hide map",UDim2.fromOffset(345,10),UDim2.fromOffset(110,24))
+        button(panel,"−",UDim2.fromOffset(474,10),UDim2.fromOffset(30,26),function() panel.Visible=false end)
+        canvas=object("TextButton",panel,{Text="",AutoButtonColor=false,Size=UDim2.fromOffset(318,266),
+            Position=UDim2.fromOffset(14,48),BackgroundColor3=Color3.fromRGB(13,39,54),BorderSizePixel=0,ClipsDescendants=true})
+        object("UICorner",canvas,{CornerRadius=UDim.new(0,10)})
+        for i=1,7 do
+            object("Frame",canvas,{Size=UDim2.new(0,1,1,0),Position=UDim2.fromScale(i/8,0),BorderSizePixel=0,BackgroundColor3=Color3.fromRGB(24,55,69)})
+            object("Frame",canvas,{Size=UDim2.new(1,0,0,1),Position=UDim2.fromScale(0,i/8),BorderSizePixel=0,BackgroundColor3=Color3.fromRGB(24,55,69)})
+        end
+        locationList=object("ScrollingFrame",panel,{Size=UDim2.fromOffset(160,266),Position=UDim2.fromOffset(346,48),
+            BackgroundTransparency=1,BorderSizePixel=0,ScrollBarThickness=3,CanvasSize=UDim2.fromOffset(0,0)})
         label(canvas,"N",UDim2.fromOffset(150,2),UDim2.fromOffset(24,18))
         button(canvas,"+",UDim2.fromOffset(4,4),UDim2.fromOffset(22,22),function() extent=math.max(1000,extent/2);refreshPins() end)
         button(canvas,"−",UDim2.fromOffset(30,4),UDim2.fromOffset(22,22),function() extent=math.min(64000,extent*2);refreshPins() end)
+        button(canvas,"Find me",UDim2.fromOffset(235,6),UDim2.fromOffset(76,24),function()
+            local root=ctx.root();if root then centerX,centerZ=root.Position.X,root.Position.Z;refreshPins() end
+        end)
         connect(canvas.InputBegan,function(input)
             if input.UserInputType~=Enum.UserInputType.MouseButton1 and input.UserInputType~=Enum.UserInputType.Touch then return end
             local x=(input.Position.X-canvas.AbsolutePosition.X)/canvas.AbsoluteSize.X
             local z=(input.Position.Y-canvas.AbsolutePosition.Y)/canvas.AbsoluteSize.Y
-            E.mark({name="Custom waypoint",position=Vector3.new((x-0.5)*extent*2,130,(z-0.5)*extent*2),kind="Waypoint"})
+            E.mark({name="Custom waypoint",position=Vector3.new(centerX+(x-0.5)*extent*2,130,centerZ+(z-0.5)*extent*2),kind="Waypoint"})
         end)
         playerPin=label(canvas,"▲ YOU",UDim2.fromScale(0.5,0.5),UDim2.fromOffset(45,18))
-        playerPin.AnchorPoint=Vector2.new(0.5,0.5);playerPin.ZIndex=5
-        button(panel,"Track latest",UDim2.fromOffset(8,282),UDim2.fromOffset(103,26),E.trackSighting)
-        button(panel,"Sail to mark",UDim2.fromOffset(118,282),UDim2.fromOffset(103,26),function()
+        playerPin.Name="PlayerLocation"
+        playerPin.AnchorPoint=Vector2.new(0.5,0.5);playerPin.ZIndex=10
+        playerPin.TextColor3=Color3.fromRGB(108,255,201);playerPin.Font=Enum.Font.GothamBold
+        selectedLabel=label(panel,"Click the map or choose a destination",UDim2.fromOffset(16,320),UDim2.fromOffset(488,28))
+        selectedLabel.TextXAlignment=Enum.TextXAlignment.Left
+        local teleport=button(panel,"Teleport",UDim2.fromOffset(14,354),UDim2.fromOffset(150,36),E.teleport)
+        teleport.Name="TeleportToWaypoint";teleport.BackgroundColor3=Color3.fromRGB(29,134,116)
+        button(panel,"Sail",UDim2.fromOffset(174,354),UDim2.fromOffset(106,36),function()
             if E.waypoint then ctx.navigate(E.waypoint) else E.status="Click the map to place a waypoint" end
         end)
-        button(panel,"Clear mark",UDim2.fromOffset(228,282),UDim2.fromOffset(103,26),E.clearWaypoint)
-        eventLabel=label(panel,"",UDim2.fromOffset(8,312),UDim2.fromOffset(324,62))
+        button(panel,"Track sighting",UDim2.fromOffset(290,354),UDim2.fromOffset(126,36),E.trackSighting)
+        button(panel,"Clear",UDim2.fromOffset(426,354),UDim2.fromOffset(80,36),E.clearWaypoint)
+        eventLabel=label(panel,"",UDim2.fromOffset(16,398),UDim2.fromOffset(488,48))
+        eventLabel.TextXAlignment=Enum.TextXAlignment.Left
         hud=label(mapGui,"",UDim2.new(0.5,-230,0,55),UDim2.fromOffset(460,40))
         hud.TextSize=15
         pointer=label(mapGui,"◆",UDim2.fromOffset(0,0),UDim2.fromOffset(120,40))
@@ -2105,7 +2182,11 @@ local function createExplorer(ctx)
         refreshPins()
         eventLabel.Text=E.lastEvent.."\n"..E.status
         local root=ctx.root()
-        if root then playerPin.Position=pinPosition(root.Position) end
+        if root then
+            local position=pinPosition(root.Position)
+            playerPin.Position=UDim2.fromScale(math.max(0.05,math.min(0.95,position.X.Scale)),math.max(0.06,math.min(0.94,position.Y.Scale)))
+        end
+        if E.waypoint then selectedLabel.Text="◆ "..E.waypoint.name end
         hud.Visible=E.waypoint~=nil;pointer.Visible=false
         if E.waypoint and root then
             hud.Text=E.waypoint.name.." · "..math.floor((root.Position-E.waypoint.position).Magnitude).." studs"
@@ -2154,7 +2235,7 @@ local director = createDirector({
     fish=function(on) if state.armed~=on then setArmed(on) end end,
 })
 local explorer=createExplorer({player=localPlayer,workspace=Workspace,root=rootPart,shown=isShown,
-    gui=function() return state.gui end,inputService=UserInputService,
+    gui=function() return state.gui end,inputService=UserInputService,stopTravel=function() director.stop() end,
     navigate=function(waypoint) return director.navigate(waypoint) end})
 for _, row in ipairs({
     {"autoBest","Best Fish","B","Rank loaded surface fishing zones"},

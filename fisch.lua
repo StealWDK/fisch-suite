@@ -1,14 +1,15 @@
--- fisch bench kit v1.0 -- one file, input-sim only
+-- fisch bench kit v2.0 -- one file, input-sim only
 -- Roblox Fisch: place 16732694052, universe 5750914919
--- No game remotes are fired. Cast, bite, minigame and shake all go through
--- simulated mouse/keyboard input -- the same lane a desktop macro uses.
+-- No game remotes are fired. Cast, shake, reel and menu drag go through
+-- simulated mouse/keyboard input, same lane a desktop macro uses.
 --
--- Menu: RightShift (toggle) | F auto fish | G auto shake | H equip rod
---       J bobber ESP | K speed | End unload | F10 probe dump
+-- Menu: RightShift (toggle) | drag the header to move it
+--       F auto fish | G auto shake | H equip rod | J bobber ESP | K speed
+--       F10 probe dump | End unload
 --
--- Defaults: everything OFF at boot except Equip rod. Press F to arm.
+-- Defaults: everything OFF at boot except Equip rod and Auto shake.
 
-local VERSION = "1.0"
+local VERSION = "2.0"
 local UNIVERSE_ID = 5750914919
 local PLACE_IDS = { [16732694052] = true }
 
@@ -24,7 +25,12 @@ do
 	if ok then VirtualInput = service end
 end
 
--- gate: universe first, then known places, then name
+local GuiService = nil
+do
+	local ok, service = pcall(function() return game:GetService("GuiService") end)
+	if ok then GuiService = service end
+end
+
 local function isFisch()
 	if game.GameId == UNIVERSE_ID then return true end
 	if PLACE_IDS[game.PlaceId] then return true end
@@ -56,11 +62,11 @@ if type(env.__fischBenchUnload) == "function" then
 end
 
 -- ======================================================================
--- config (live table, menu edits it in place)
+-- config
 -- ======================================================================
 local CFG = {
 	autoFish = false,
-	autoShake = false,
+	autoShake = true,
 	equipRod = true,
 	bobberEsp = false,
 	speed = false,
@@ -68,37 +74,38 @@ local CFG = {
 	walkSpeed = 36,
 	jumpPower = 55,
 
-	castHoldMin = 0.55,
-	castHoldMax = 0.90,
-	castTimeout = 14,
-	castDelayMin = 0.45,
-	castDelayMax = 1.20,
-	biteTimeout = 30,
-	biteDrop = 0.35,
-	bitePoll = 0.04,
-	reelClickHold = 0.09,
-	reelWait = 3.5,
-	minigameTimeout = 40,
-	minigamePoll = 0.03,
-	minigameDeadband = 0.04,
-	leadTime = 0.06,
-	toggleFloor = 0.03,
-	pulseHold = 0.34,
-	pulseRest = 0.16,
+	-- cast
+	castReleasePct = 99,
+	castBarWait = 0.5,
+	castMaxHold = 2.2,
+	castFallbackMin = 0.7,
+	castFallbackMax = 0.95,
+	castSettle = 0.12,
 
-	shakeEvery = 2.4,
-	shakeFallbackKey = "Space",
-	useShakeKey = false,
+	-- waiting / shake
+	biteTimeout = 35,
+	shakeInterval = 0.03,
+	useShakeKey = true,
+	shakeKey = "Return",
 
-	uiRefresh = 0.15,
-	maxScan = 5000,
+	-- reel minigame
+	reelStartDelay = 0.10,
+	minigameTimeout = 45,
+	poll = 0.02,
+	completePct = 99.7,
+	postCatchDelay = 0.35,
+	postCastDelayMin = 0.25,
+	postCastDelayMax = 0.55,
+
+	-- ui / esp
+	uiRefresh = 0.3,
+	espEvery = 0.6,
+	maxScan = 2500,
 }
 
 local PATTERNS = {
 	bobber = { "bobber", "float", "fishingbobber", "bait" },
-	minigame = { "fishingminigame", "minigame", "fishgame", "fishinggame", "fishingbar", "reel" },
-	rod = { "rod", "fishing" },
-	shake = { "shake" },
+	rod = { "rod", "fishing", "aria", "bellona", "waraxe", "lullaby", "requiem", "splitbranch", "twig" },
 }
 
 local state = {
@@ -107,33 +114,28 @@ local state = {
 	stage = "idle",
 	casts = 0,
 	reels = 0,
+	catches = 0,
 	fails = 0,
 	shakes = 0,
+	keyShakes = 0,
+	shakeTick = 0,
+	shakeSelected = nil,
 	startedAt = os.clock(),
 	mouseDown = false,
 	mx = 0,
 	my = 0,
-	lastFlip = 0,
-	bobber = nil,
-	bobberAt = 0,
-	minigameFrame = nil,
-	minigameAt = 0,
-	solveBar = "",
-	solveMarker = "",
-	solveAxis = "",
-	solves = 0,
-	pulses = 0,
-	shakeButton = nil,
-	shakeButtonAt = 0,
+	lastError = "",
 	workerRun = 0,
 	errorStreak = 0,
-	lastError = "",
 	savedSpeed = nil,
+	bobber = nil,
+	bobberAt = 0,
 	espOwner = nil,
 	espHighlight = nil,
+	espBillboard = nil,
 	espLabel = nil,
-	ui = nil,
 	gui = nil,
+	ui = nil,
 	conns = {},
 }
 
@@ -177,8 +179,14 @@ local function track(connection)
 	return connection
 end
 
+local function safeCall(fn, ...)
+	local ok, a, b, c = pcall(fn, ...)
+	if ok then return a, b, c end
+	return nil
+end
+
 -- ======================================================================
--- character / camera helpers
+-- character / gui helpers
 -- ======================================================================
 local function character()
 	return localPlayer.Character
@@ -197,7 +205,7 @@ local function rootPart()
 end
 
 local function playerGui()
-	return localPlayer:FindFirstChildOfClass("PlayerGui")
+	return localPlayer:FindFirstChildOfClass("PlayerGui") or localPlayer:FindFirstChild("PlayerGui")
 end
 
 local function viewportCentre()
@@ -209,8 +217,22 @@ local function viewportCentre()
 	return 512, 384
 end
 
+-- ancestor-aware visibility: Visible ~= false and Enabled ~= false up the tree
+local function isShown(inst)
+	if inst == nil or inst.Parent == nil then return false end
+	local node = inst
+	while node and node ~= game do
+		local okV, vis = pcall(function() return node.Visible end)
+		if okV and vis == false then return false end
+		local okE, en = pcall(function() return node.Enabled end)
+		if okE and en == false then return false end
+		node = node.Parent
+	end
+	return true
+end
+
 -- ======================================================================
--- input layer: VirtualInputManager first, executor mouse helpers second
+-- input layer
 -- ======================================================================
 local function mouseRelease()
 	if not state.mouseDown then return end
@@ -244,334 +266,384 @@ local function mousePress(x, y)
 		state.lastError = "no mouse injection (VirtualInputManager blocked)"
 		return false
 	end
-	state.mouseDown, state.mx, state.my, state.lastFlip = true, x, y, os.clock()
+	state.mouseDown, state.mx, state.my = true, x, y
 	return true
 end
 
 local function mouseClick(x, y, hold)
 	if not x or not y then x, y = viewportCentre() end
 	if not mousePress(x, y) then return false end
-	task.wait(hold or 0.06)
+	task.wait(hold or 0.04)
 	mouseRelease()
 	return true
 end
 
-local function sendKey(keyName)
+local function sendKey(keyName, hold)
 	local key = Enum.KeyCode[keyName]
 	if not key then return false end
 	local ok = false
 	if VirtualInput then
 		ok = pcall(function() VirtualInput:SendKeyEvent(true, key, false, game) end)
 		if ok then
-			task.wait(0.05)
+			if hold and hold > 0 then task.wait(hold) end
 			pcall(function() VirtualInput:SendKeyEvent(false, key, false, game) end)
 		end
 	end
 	if not ok and type(keypress) == "function" then
-		ok = pcall(keypress, 0.05)
+		ok = pcall(keypress, 0.03)
 	end
 	return ok
 end
 
 -- ======================================================================
--- bobber discovery: bounded BFS, nearest matching BasePart
+-- cast: hold mouse, watch the power bar under HumanoidRootPart.power.bar
 -- ======================================================================
-local function findBobber()
-	local origin = rootPart()
-	if not origin then return nil end
-	local best, bestDist = nil, 300
-	local visited = 0
-	local queue = {}
-
-	local c = character()
-	if c then
-		for _, d in ipairs(c:GetDescendants()) do
-			if d:IsA("BasePart") and matchesAny(d.Name, PATTERNS.bobber) then
-				local dist = (d.Position - origin.Position).Magnitude
-				if dist < bestDist then best, bestDist = d, dist end
-			end
-		end
-	end
-	if best then return best end
-
-	local objects = Workspace:FindFirstChild("Objects")
-	if objects then queue[#queue + 1] = objects end
-	queue[#queue + 1] = Workspace
-
-	local head = 1
-	while head <= #queue and visited < CFG.maxScan do
-		local node = queue[head]
-		head = head + 1
-		local children = node:GetChildren()
-		for i = 1, #children do
-			local child = children[i]
-			visited = visited + 1
-			if visited > CFG.maxScan then break end
-			local cls = child.ClassName
-			if child:IsA("BasePart") then
-				if matchesAny(child.Name, PATTERNS.bobber) then
-					local dist = (child.Position - origin.Position).Magnitude
-					if dist < bestDist then best, bestDist = child, dist end
-				end
-			elseif cls == "Model" or cls == "Folder" or cls == "Accessory" or cls == "Workspace" then
-				if #queue < 30000 then queue[#queue + 1] = child end
-			end
-		end
-	end
-	return best
+local function findPowerBar()
+	local hrp = rootPart()
+	if not hrp then return nil end
+	local power = hrp:FindFirstChild("power")
+	if not power then return nil end
+	local bar = power:FindFirstChild("bar", true)
+	if not bar then return nil end
+	return bar
 end
 
-local function currentBobber()
-	if state.bobber and state.bobber.Parent then return state.bobber end
-	if os.clock() < state.bobberAt then return state.bobber end
-	state.bobberAt = os.clock() + 0.2
-	state.bobber = findBobber()
-	return state.bobber
-end
-
--- ======================================================================
--- minigame: find the frame, learn bar + marker by observation
--- ======================================================================
-local function isVisible(inst)
-	local node = inst
-	while node and node ~= game do
-		local okV, visible = pcall(function() return node.Visible end)
-		if okV and visible == false then return false end
-		local okE, enabled = pcall(function() return node.Enabled end)
-		if okE and enabled == false then return false end
-		node = node.Parent
-	end
-	return inst ~= nil and inst.Parent ~= nil
-end
-
-local function findNamedMinigame()
-	local gui = playerGui()
-	if not gui then return nil end
-	local list = gui:GetDescendants()
-	for i = 1, #list do
-		local d = list[i]
-		if d:IsA("GuiObject") and d.Visible and matchesAny(d.Name, PATTERNS.minigame) then
-			return d
-		end
+local function powerPercent(bar)
+	if not bar or not bar.Parent then return nil end
+	local ok, v = pcall(function() return bar.Size.Y.Scale end)
+	if ok and type(v) == "number" then
+		return clamp(v * 100, 0, 100)
 	end
 	return nil
 end
 
-local function findShapedMinigame()
-	local gui = playerGui()
-	local cam = Workspace.CurrentCamera
-	if not (gui and cam) then return nil end
-	local vs = cam.ViewportSize
-	if not (vs and vs.X and vs.Y) then return nil end
-	local best, bestArea = nil, math.huge
-	local list = gui:GetDescendants()
-	for i = 1, #list do
-		local d = list[i]
-		if d:IsA("GuiObject") and d.Visible then
-			local size = d.AbsoluteSize
-			if size and size.X >= 140 and size.Y >= 36 and size.X <= vs.X * 0.9 and size.Y <= vs.Y * 0.85 then
-				local kids = 0
-				local children = d:GetChildren()
-				for j = 1, #children do
-					local ch = children[j]
-					if ch:IsA("GuiObject") and ch.Visible then kids = kids + 1 end
-				end
-				if kids >= 2 then
-					local area = size.X * size.Y
-					if area < bestArea then best, bestArea = d, area end
-				end
-			end
-		end
-	end
-	return best
-end
-
-local function findMinigame(allowShaped)
-	if state.minigameFrame and state.minigameFrame.Parent and isVisible(state.minigameFrame) then
-		return state.minigameFrame
-	end
-	if os.clock() < state.minigameAt then return nil end
-	state.minigameAt = os.clock() + 0.12
-	state.minigameFrame = findNamedMinigame()
-	if not state.minigameFrame and allowShaped then
-		state.minigameFrame = findShapedMinigame()
-	end
-	return state.minigameFrame
-end
-
-local function snapshot(container)
-	local list, positions = {}, {}
-	local n = 0
-	local all = container:GetDescendants()
-	for i = 1, #all do
-		local d = all[i]
-		if n >= 240 then break end
-		if d:IsA("GuiObject") and d.Visible then
-			local size = d.AbsoluteSize
-			if size and size.X > 3 and size.Y > 3 then
-				n = n + 1
-				list[n] = d
-				local p = d.AbsolutePosition
-				positions[d] = { x = p.X + size.X * 0.5, y = p.Y + size.Y * 0.5 }
-			end
-		end
-	end
-	return list, positions
-end
-
-local function midCoord(inst, axis)
-	local p, s = inst.AbsolutePosition, inst.AbsoluteSize
-	if axis == "y" then return p.Y + s.Y * 0.5 end
-	return p.X + s.X * 0.5
-end
-
--- Press once, see what moves: the object that follows our press is the bar,
--- the one that drifts on its own is the marker/target.
-local function calibrate(container)
-	local list, before = snapshot(container)
-	if #list < 2 then return nil end
-
+local function castAndRelease()
 	local cx, cy = viewportCentre()
-	if not mousePress(cx, cy) then return nil end
-	task.wait(0.2)
-	local _, during = snapshot(container)
-	mouseRelease()
-	task.wait(0.14)
-	local _, after = snapshot(container)
-
-	local bar, barMove, axis = nil, 0, "y"
-	for i = 1, #list do
-		local inst = list[i]
-		local a, b = before[inst], during[inst]
-		if a and b then
-			local dx, dy = b.x - a.x, b.y - a.y
-			local m = math.abs(dx) + math.abs(dy)
-			if m > barMove then
-				bar, barMove = inst, m
-				if math.abs(dy) >= math.abs(dx) then axis = "y" else axis = "x" end
-			end
-		end
-	end
-	if not bar or barMove < 1.2 then return nil end
-
-	local marker, markMove = nil, 0
-	for i = 1, #list do
-		local inst = list[i]
-		if inst ~= bar then
-			local b, d = during[inst], after[inst]
-			if b and d then
-				local m = math.abs(axis == "y" and (d.y - b.y) or (d.x - b.x))
-				if m > markMove then marker, markMove = inst, m end
-			end
-		end
-	end
-	if not marker or markMove < 0.4 then return nil end
-
-	local a, b = before[bar], during[bar]
-	if not (a and b) then return nil end
-	local dir
-	if axis == "y" then dir = b.y - a.y else dir = b.x - a.x end
-	if math.abs(dir) < 0.2 then return nil end
-	state.calibDir = dir
-	state.calibBarBefore = a.y
-	state.calibBarDuring = b.y
-	state.calibMarkerDuring = during[marker] and during[marker].y or -1
-	state.calibMarkerAfter = after[marker] and after[marker].y or -1
-	return bar, marker, axis, dir
-end
-
-local function pulseMinigame(container)
-	state.pulses = state.pulses + 1
+	if not mousePress(cx, cy) then return false end
 	local started = os.clock()
-	local cx, cy = viewportCentre()
-	while state.alive and state.armed and os.clock() - started < CFG.minigameTimeout do
-		if not (container and container.Parent and isVisible(container)) then break end
-		if mousePress(cx, cy) then
-			task.wait(CFG.pulseHold)
-			mouseRelease()
-			task.wait(CFG.pulseRest)
-		else
+	local bar = findPowerBar()
+	local barWaitUntil = started + CFG.castBarWait
+	local sawPct = false
+	local lastPct = nil
+	local lastChange = started
+
+	while state.alive and state.armed do
+		local now = os.clock()
+		if now - started >= CFG.castMaxHold then break end
+		if not bar and now <= barWaitUntil then bar = findPowerBar() end
+		if bar then
+			local pct = powerPercent(bar)
+			if pct then
+				sawPct = true
+				if lastPct == nil or math.abs(pct - lastPct) >= 0.4 then lastChange = now end
+				lastPct = pct
+				if pct >= CFG.castReleasePct then break end
+				if now - lastChange > 1.1 then break end
+			elseif now - started > CFG.castFallbackMin then
+				break
+			end
+		elseif now > barWaitUntil then
 			break
 		end
-	end
-	mouseRelease()
-end
-
-local function solveMinigame(container)
-	local bar, marker, axis, dir = calibrate(container)
-	if not bar or not marker then
-		state.lastError = "minigame calibration failed, pulse fallback"
-		pulseMinigame(container)
-		return false
+		task.wait(0.015)
 	end
 
-	local started = os.clock()
-	local cx, cy = viewportCentre()
-	state.solves = state.solves + 1
-	state.solveBar = tostring(bar.Name)
-	state.solveMarker = tostring(marker.Name)
-	state.solveAxis = axis
-	state.solveLog = state.solveLog or {}
-	state.solveLog[#state.solveLog + 1] = {
-		bar = tostring(bar.Name),
-		marker = tostring(marker.Name),
-		axis = axis,
-		dir = dir,
-	}
-	local lastMarker = midCoord(marker, axis)
-	local lastBar = midCoord(bar, axis)
-	local velocity = 0
-	local stillSince = os.clock()
-
-	while state.alive and state.armed and os.clock() - started < CFG.minigameTimeout do
-		if not (bar.Parent and marker.Parent and isVisible(bar) and isVisible(marker)) then break end
-
-		local barCoord = midCoord(bar, axis)
-		local markerCoord = midCoord(marker, axis)
-		local dt = math.max(CFG.minigamePoll, 0.016)
-		velocity = velocity * 0.65 + ((markerCoord - lastMarker) / dt) * 0.35
-
-		local barSpan = axis == "y" and bar.AbsoluteSize.Y or bar.AbsoluteSize.X
-		local deadband = math.max(1.5, barSpan * CFG.minigameDeadband)
-		local target = markerCoord + velocity * CFG.leadTime
-		local errorValue = target - barCoord
-		local wantsHold = math.abs(errorValue) > deadband and (errorValue * dir > 0)
-		if state.trace then
-			state.trace[#state.trace + 1] = {
-				t = os.clock() - started,
-				bar = barCoord,
-				marker = markerCoord,
-				target = target,
-				err = errorValue,
-				dir = dir,
-				want = wantsHold,
-				down = state.mouseDown,
-			}
-		end
-
-		if os.clock() - state.lastFlip >= CFG.toggleFloor then
-			if wantsHold and not state.mouseDown then
-				mousePress(cx, cy)
-			elseif not wantsHold and state.mouseDown then
-				mouseRelease()
-			end
-		end
-
-		if math.abs(barCoord - lastBar) < 0.12 and math.abs(markerCoord - lastMarker) < 0.12 then
-			if os.clock() - stillSince > 2.2 then break end
-		else
-			stillSince = os.clock()
-		end
-		lastBar, lastMarker = barCoord, markerCoord
-		task.wait(CFG.minigamePoll)
+	if not sawPct then
+		local want = randRange(CFG.castFallbackMin, CFG.castFallbackMax)
+		local elapsed = os.clock() - started
+		if elapsed < want then task.wait(want - elapsed) end
 	end
-
 	mouseRelease()
 	return true
 end
 
 -- ======================================================================
--- actions: rod, shake, speed, ESP
+-- shake: PlayerGui.shakeui.safezone.button, click while waiting for a bite
+-- ======================================================================
+local function isGuiButton(inst)
+	if not inst then return false end
+	return inst:IsA("ImageButton") or inst:IsA("TextButton")
+end
+
+local function findShakeButton()
+	local pg = playerGui()
+	if not pg then return nil end
+	local gui = pg:FindFirstChild("shakeui") or pg:FindFirstChild("ShakeUI")
+	if not gui or not isShown(gui) then return nil end
+	local safe = gui:FindFirstChild("safezone") or gui
+	local btn = safe:FindFirstChild("button") or safe:FindFirstChild("Button")
+	if not btn then btn = gui:FindFirstChild("button", true) end
+	if btn and isGuiButton(btn) and isShown(btn) then return btn end
+	return nil
+end
+
+local function clearShakeSelection()
+	if state.shakeSelected and GuiService then
+		local target = state.shakeSelected
+		pcall(function()
+			if GuiService.SelectedObject == target then
+				GuiService.SelectedObject = nil
+			end
+		end)
+	end
+	state.shakeSelected = nil
+end
+
+-- Select the shake ImageButton and send Return. Every other shake tick uses
+-- this path; the ticks in between click the button center with injected mouse.
+local function shakeByKey(btn)
+	if not (GuiService and VirtualInput) then return false end
+	local ok = pcall(function() GuiService.SelectedObject = btn end)
+	if not ok then return false end
+	local selected = false
+	pcall(function() selected = (GuiService.SelectedObject == btn) end)
+	if not selected then return false end
+	state.shakeSelected = btn
+	if not sendKey(CFG.shakeKey, 0.012) then return false end
+	state.keyShakes = state.keyShakes + 1
+	return true
+end
+
+local function shakeOnce()
+	local btn = findShakeButton()
+	if not btn then
+		clearShakeSelection()
+		return false
+	end
+	state.shakeTick = state.shakeTick + 1
+	if CFG.useShakeKey and (state.shakeTick % 2 == 0) and shakeByKey(btn) then
+		state.shakes = state.shakes + 1
+		return true
+	end
+	local p, s = btn.AbsolutePosition, btn.AbsoluteSize
+	if p and s and s.X > 0 and s.Y > 0 then
+		local ok = mouseClick(p.X + s.X * 0.5, p.Y + s.Y * 0.5, 0.018)
+		if ok then
+			state.shakes = state.shakes + 1
+			return true
+		end
+	end
+	if CFG.useShakeKey and shakeByKey(btn) then
+		state.shakes = state.shakes + 1
+		return true
+	end
+	return false
+end
+
+-- ======================================================================
+-- reel: PlayerGui.reel.bar { fish, playerbar, progress.bar }
+-- ======================================================================
+local function getReelGui()
+	local pg = playerGui()
+	if not pg then return nil end
+	local reel = pg:FindFirstChild("reel") or pg:FindFirstChild("Reel")
+	if reel and isShown(reel) then return reel end
+	return nil
+end
+
+local function getReelParts(reel)
+	if not reel then return nil end
+	local bar = reel:FindFirstChild("bar") or reel:FindFirstChild("Bar")
+	if not bar or not isShown(bar) then return nil end
+	local fish = bar:FindFirstChild("fish")
+	local pbar = bar:FindFirstChild("playerbar")
+	if not (fish and pbar) then return nil end
+	if not isShown(fish) or not isShown(pbar) then return nil end
+	local progress = bar:FindFirstChild("progress")
+	local progbar = progress and progress:FindFirstChild("bar")
+	return { reel = reel, bar = bar, fish = fish, playerbar = pbar, progressBar = progbar }
+end
+
+local function progressPercent(ctx)
+	local pb = ctx and ctx.progressBar
+	if not pb then return nil end
+	local ok, v = pcall(function() return pb.Size.X.Scale end)
+	if ok and type(v) == "number" then
+		return clamp(v * 100, 0, 100)
+	end
+	return nil
+end
+
+local function waitForReel(timeout)
+	local deadline = os.clock() + timeout
+	local nextShake = 0
+	while state.alive and state.armed and os.clock() < deadline do
+		local reel = getReelGui()
+		if reel and getReelParts(reel) then
+			clearShakeSelection()
+			return reel
+		end
+		local now = os.clock()
+		if CFG.autoShake and now >= nextShake then
+			if shakeOnce() then
+				nextShake = now + CFG.shakeInterval
+			else
+				nextShake = now + 0.12
+			end
+		end
+		task.wait(0.025)
+	end
+	clearShakeSelection()
+	return nil
+end
+
+-- one controller instance per minigame attempt
+local function newController()
+	return {
+		smoothFishX = 0, smoothBarCenter = 0,
+		prevFishX = 0, prevBarCenter = 0,
+		fishVelEma = 0, barVelEma = 0, errorIntegral = 0,
+		smoothControl = 0, hasLastFrame = false, lastTime = 0,
+		centerPulseReleaseUntil = 0, lastDirectFish = nil,
+	}
+end
+
+local function trackMetrics(ctx)
+	local bar, fish, pbar = ctx.bar, ctx.fish, ctx.playerbar
+	local bp, bs = bar.AbsolutePosition, bar.AbsoluteSize
+	if not (bp and bs and bs.X > 1) then return nil end
+	local fp, fs = fish.AbsolutePosition, fish.AbsoluteSize
+	local pp, ps = pbar.AbsolutePosition, pbar.AbsoluteSize
+	if not (fp and fs and pp and ps and ps.X > 0) then return nil end
+	-- AbsolutePosition is the top-left of the rendered frame; playerbar is
+	-- centered via its width, matching the live-game metric normalized 0..1.
+	local fishCenter = (fp.X + fs.X * 0.5 - bp.X) / bs.X
+	local barPos = (pp.X + ps.X * 0.5 - bp.X) / bs.X
+	local barWidth = ps.X / bs.X
+	return fishCenter, barPos, math.max(0.001, barWidth)
+end
+
+-- Proportional-derivative prediction around fishCenter vs playerbar position.
+-- Same tuned shape as the modern public solver: lead the fish, damp bar
+-- velocity, hold when fish sits right of the bar, release when left.
+local function updateController(c, ctx, now, cx, cy)
+	local fishCenter, barPos, barWidth01 = trackMetrics(ctx)
+	if not fishCenter then mouseRelease(); return end
+	local fishX, bar, barWidth = fishCenter * 1000, barPos * 1000, math.max(1.0, barWidth01 * 1000)
+
+	-- A rod effect can teleport the fish. Drop stale velocity/smoothing so the
+	-- controller does not keep chasing where the fish used to be.
+	local jumpThreshold = math.max(0.12, barWidth01 * 1.50)
+	local jumped = c.lastDirectFish ~= nil and math.abs(fishCenter - c.lastDirectFish) >= jumpThreshold
+	c.lastDirectFish = fishCenter
+	if jumped then
+		c.hasLastFrame = false
+		c.fishVelEma, c.barVelEma = 0, 0
+		c.smoothControl, c.errorIntegral = 0, 0
+		c.centerPulseReleaseUntil = 0
+	end
+
+	local dt = c.hasLastFrame and math.max(0.001, now - c.lastTime) or 0.016
+	if not c.hasLastFrame then
+		c.smoothFishX, c.smoothBarCenter = fishX, bar
+		c.prevFishX, c.prevBarCenter = fishX, bar
+		c.lastTime, c.hasLastFrame = now, true
+	else
+		local alpha = 0.9
+		c.smoothFishX = alpha * fishX + (1 - alpha) * c.smoothFishX
+		c.smoothBarCenter = alpha * bar + (1 - alpha) * c.smoothBarCenter
+	end
+
+	local fishVel = (c.smoothFishX - c.prevFishX) / dt
+	local barVel = (c.smoothBarCenter - c.prevBarCenter) / dt
+	c.fishVelEma = 0.82 * fishVel + 0.18 * c.fishVelEma
+	c.barVelEma = 0.78 * barVel + 0.22 * c.barVelEma
+	c.prevFishX, c.prevBarCenter, c.lastTime = c.smoothFishX, c.smoothBarCenter, now
+
+	local baseError = c.smoothFishX - c.smoothBarCenter
+	local fishLeadMax = math.max(2.0, barWidth * 0.18)
+	local barLeadMax = math.max(2.0, barWidth * 0.12)
+	local fishLead = clamp(c.fishVelEma * 0.165, -fishLeadMax, fishLeadMax)
+	local barLead = clamp(c.barVelEma * 0.028, -barLeadMax, barLeadMax)
+	local predicted = c.smoothFishX + 0.5 * fishLead - (c.smoothBarCenter + 0.35 * barLead)
+	local err = 0.65 * baseError + 0.35 * predicted
+
+	if c.fishVelEma > 0 and err > -barWidth * 0.1 then
+		err = err + clamp(c.fishVelEma * 0.085, 0, math.max(2.0, barWidth * 0.22))
+	end
+	err = err + clamp(barWidth * 0.035, 1.5, 5.0)
+	c.errorIntegral = clamp(c.errorIntegral + err * dt, -130, 130)
+
+	local sideMargin = barWidth * 0.6
+	local clampV = 34.0
+	local raw
+	if c.smoothFishX < sideMargin then
+		raw = -clampV
+	elseif c.smoothFishX > 1000 - sideMargin then
+		raw = clampV
+	else
+		raw = 1.25 * err + 0.06 * c.errorIntegral + 1.85 * (c.fishVelEma - c.barVelEma)
+		raw = clamp(raw, -clampV, clampV)
+	end
+	c.smoothControl = 0.94 * raw + 0.06 * c.smoothControl
+
+	local control = c.smoothControl
+	local centerZone = math.max(2.0, barWidth * 0.05)
+	local hold
+	if math.abs(err) <= centerZone then
+		if now < c.centerPulseReleaseUntil then
+			hold = false
+		elseif control > 7.0 then
+			hold = (now % 0.032) < 0.012
+			if hold then c.centerPulseReleaseUntil = now + 0.012 end
+		elseif control < -7.0 then
+			hold = false
+		elseif control > 0 then
+			hold = (now % 0.032) < 0.008
+		else
+			hold = false
+		end
+	else
+		hold = control > 7.0
+	end
+
+	if hold then
+		if not state.mouseDown then mousePress(cx, cy) end
+	else
+		mouseRelease()
+	end
+end
+
+local function playMinigame(reel)
+	clearShakeSelection()
+	local ctx = nil
+	local waitUntil = os.clock() + 0.8
+	repeat
+		ctx = getReelParts(reel)
+		if not ctx then task.wait(0.03) end
+	until ctx or os.clock() > waitUntil or not state.alive or not state.armed
+	if not ctx then return false, false end
+
+	local cx, cy = viewportCentre()
+	task.wait(CFG.reelStartDelay)
+	mouseRelease()
+	local ctrl = newController()
+	local started = os.clock()
+	local lastPct = 0
+	local complete = false
+
+	while state.alive and state.armed and os.clock() - started < CFG.minigameTimeout do
+		local liveReel = getReelGui()
+		if not liveReel then break end
+		ctx = getReelParts(liveReel)
+		if ctx then
+			local pct = progressPercent(ctx)
+			if pct then
+				lastPct = pct
+				if pct >= CFG.completePct then complete = true; break end
+			end
+			updateController(ctrl, ctx, os.clock(), cx, cy)
+		else
+			mouseRelease()
+		end
+		task.wait(CFG.poll)
+	end
+	mouseRelease()
+	return true, complete or lastPct >= 90
+end
+
+-- ======================================================================
+-- rod, speed, ESP
 -- ======================================================================
 local function equipRod()
 	local c, h = character(), humanoid()
@@ -586,47 +658,6 @@ local function equipRod()
 		if tool:IsA("Tool") and matchesAny(tool.Name, PATTERNS.rod) then
 			if pcall(function() h:EquipTool(tool) end) then return true end
 		end
-	end
-	return false
-end
-
-local function findShakeButton()
-	if state.shakeButton and state.shakeButton.Parent and state.shakeButton.Visible then
-		return state.shakeButton
-	end
-	if os.clock() < state.shakeButtonAt then return nil end
-	state.shakeButtonAt = os.clock() + 0.15
-	local gui = playerGui()
-	if not gui then return nil end
-	state.shakeButton = nil
-	local list = gui:GetDescendants()
-	for i = 1, #list do
-		local d = list[i]
-		if (d:IsA("TextButton") or d:IsA("ImageButton")) and d.Visible then
-			local haystack = tostring(d.Name or "")
-			if d:IsA("TextButton") then haystack = haystack .. " " .. tostring(d.Text or "") end
-			if matchesAny(haystack, PATTERNS.shake) then
-				state.shakeButton = d
-				return d
-			end
-		end
-	end
-	return nil
-end
-
-local function shakeOnce()
-	local button = findShakeButton()
-	if button then
-		local p, s = button.AbsolutePosition, button.AbsoluteSize
-		if p and s then
-			local ok = mouseClick(p.X + s.X * 0.5, p.Y + s.Y * 0.5, 0.05)
-			if ok then state.shakes = state.shakes + 1 end
-			return ok
-		end
-	end
-	if CFG.useShakeKey and sendKey(CFG.shakeFallbackKey) then
-		state.shakes = state.shakes + 1
-		return true
 	end
 	return false
 end
@@ -653,26 +684,74 @@ local function applySpeed()
 	end
 end
 
+local function findBobber()
+	local origin = rootPart()
+	if not origin then return nil end
+	local best, bestDist = nil, 300
+	local visited = 0
+	local queue = {}
+	local c = character()
+	if c then
+		local desc = c:GetDescendants()
+		for i = 1, #desc do
+			local d = desc[i]
+			if d:IsA("BasePart") and matchesAny(d.Name, PATTERNS.bobber) then
+				local dist = (d.Position - origin.Position).Magnitude
+				if dist < bestDist then best, bestDist = d, dist end
+			end
+		end
+	end
+	if best then return best end
+	local objects = Workspace:FindFirstChild("Objects")
+	if objects then queue[#queue + 1] = objects end
+	local head = 1
+	while head <= #queue and visited < CFG.maxScan do
+		local node = queue[head]
+		head = head + 1
+		local children = node:GetChildren()
+		for i = 1, #children do
+			local child = children[i]
+			visited = visited + 1
+			if visited > CFG.maxScan then break end
+			if child:IsA("BasePart") then
+				if matchesAny(child.Name, PATTERNS.bobber) then
+					local dist = (child.Position - origin.Position).Magnitude
+					if dist < bestDist then best, bestDist = child, dist end
+				end
+			elseif child.ClassName == "Model" or child.ClassName == "Folder" then
+				if #queue < 4000 then queue[#queue + 1] = child end
+			end
+		end
+	end
+	return best
+end
+
+local function currentBobber()
+	if state.bobber and state.bobber.Parent then return state.bobber end
+	if os.clock() < state.bobberAt then return state.bobber end
+	state.bobberAt = os.clock() + 0.75
+	state.bobber = findBobber()
+	return state.bobber
+end
+
 local function clearEsp()
 	if state.espHighlight then pcall(function() state.espHighlight:Destroy() end) end
+	if state.espBillboard then pcall(function() state.espBillboard:Destroy() end) end
 	if state.espLabel then pcall(function() state.espLabel:Destroy() end) end
-	state.espHighlight, state.espLabel, state.espOwner = nil, nil, nil
+	state.espHighlight, state.espBillboard, state.espLabel, state.espOwner = nil, nil, nil, nil
 end
 
 local function updateEsp()
-	if not CFG.bobberEsp then
-		if state.espHighlight or state.espLabel then clearEsp() end
-		return
-	end
+	if not CFG.bobberEsp then return end
 	local bobber = currentBobber()
 	if not bobber then
-		if state.espHighlight or state.espLabel then clearEsp() end
+		if state.espHighlight or state.espBillboard or state.espLabel then clearEsp() end
 		return
 	end
 	if state.espOwner ~= bobber then
 		clearEsp()
 		state.espOwner = bobber
-		pcall(function()
+		local ok = pcall(function()
 			local highlight = Instance.new("Highlight")
 			highlight.Name = "FischBobberHighlight"
 			highlight.FillColor = Color3.fromRGB(60, 190, 255)
@@ -690,6 +769,7 @@ local function updateEsp()
 			billboard.StudsOffset = Vector3.new(0, 1.5, 0)
 			billboard.AlwaysOnTop = true
 			billboard.Parent = bobber
+			state.espBillboard = billboard
 			local label = Instance.new("TextLabel")
 			label.Size = UDim2.fromScale(1, 1)
 			label.BackgroundTransparency = 1
@@ -700,54 +780,20 @@ local function updateEsp()
 			label.Parent = billboard
 			state.espLabel = label
 		end)
+		if not ok then clearEsp() end
 	end
 	if state.espLabel and state.espLabel.Parent then
 		local origin = rootPart()
 		if origin then
-			state.espLabel.Text = string.format("bobber %.0f", (bobber.Position - origin.Position).Magnitude)
+			local text = string.format("bobber %.0f", (bobber.Position - origin.Position).Magnitude)
+			if state.espLabel.Text ~= text then state.espLabel.Text = text end
 		end
 	end
 end
 
 -- ======================================================================
--- cast cycle
+-- one full cast -> shake -> reel cycle
 -- ======================================================================
-local function waitForBobber(timeout, previous, prevPos)
-	local deadline = os.clock() + timeout
-	repeat
-		local b = currentBobber()
-		if b then
-			if b ~= previous then return b end
-			if prevPos and (b.Position - prevPos).Magnitude > 3 then return b end
-		end
-		task.wait(0.08)
-	until os.clock() > deadline or not state.alive or not state.armed
-	return nil
-end
-
-local function waitForBite(bobber)
-	local peak = bobber.Position.Y
-	local started = os.clock()
-	local nextShake = started + CFG.shakeEvery
-	while state.alive and state.armed do
-		if os.clock() - started > CFG.biteTimeout then return false end
-		if not bobber.Parent then return true end
-
-		local y = bobber.Position.Y
-		if y > peak then peak = y end
-		if peak - y >= CFG.biteDrop then return true end
-
-		if findMinigame(false) then return true end
-
-		if CFG.autoShake and os.clock() >= nextShake then
-			nextShake = os.clock() + CFG.shakeEvery + math.random() * 0.5
-			shakeOnce()
-		end
-		task.wait(CFG.bitePoll)
-	end
-	return false
-end
-
 local function runCycle()
 	if CFG.equipRod then equipRod() end
 	local h = humanoid()
@@ -756,67 +802,51 @@ local function runCycle()
 		return false
 	end
 
-	local cx, cy = viewportCentre()
-	local previous = currentBobber()
-	local prevPos = previous and previous.Position or nil
-	state.bobber = nil
-	state.bobberAt = 0
-	state.minigameFrame = nil
-	state.minigameAt = 0
-
 	state.stage = "casting"
-	if not mousePress(cx, cy) then return false end
-	task.wait(randRange(CFG.castHoldMin, CFG.castHoldMax))
-	mouseRelease()
-	state.casts = state.casts + 1
-
-	local bobber = waitForBobber(CFG.castTimeout, previous, prevPos)
-	if not bobber then
+	if not castAndRelease() then
 		state.fails = state.fails + 1
-		state.lastError = "no bobber after cast (run F10 probe)"
+		state.lastError = "no mouse injection"
 		return false
 	end
+	state.casts = state.casts + 1
+	task.wait(CFG.castSettle)
 
 	state.stage = "waiting"
-	if not waitForBite(bobber) then
+	local reel = waitForReel(CFG.biteTimeout)
+	if not reel then
 		state.fails = state.fails + 1
-		state.lastError = "no bite"
+		state.lastError = "no reel after cast (F10 probe)"
 		mouseRelease()
 		return false
 	end
 
-	state.stage = "reeling"
-	mousePress(cx, cy)
-	task.wait(CFG.reelClickHold)
-	mouseRelease()
-
-	local frame = findMinigame(false)
-	local deadline = os.clock() + CFG.reelWait
-	while not frame and os.clock() < deadline and state.alive and state.armed do
-		task.wait(0.08)
-		frame = findMinigame(true)
-	end
-
-	if frame then
-		state.stage = "minigame"
-		solveMinigame(frame)
-		state.reels = state.reels + 1
+	state.stage = "minigame"
+	local reached, caught = playMinigame(reel)
+	state.reels = state.reels + 1
+	if caught then
+		state.catches = state.catches + 1
 		state.lastError = ""
+	elseif reached then
+		state.fails = state.fails + 1
+		state.lastError = "minigame lost"
 	else
 		state.fails = state.fails + 1
-		state.lastError = "minigame frame not found"
+		state.lastError = "reel gui missing parts"
 	end
-	state.minigameFrame = nil
-	state.minigameAt = 0
-	state.bobber = nil
-	state.bobberAt = 0
+	if caught then
+		local untilClose = os.clock() + 1.2
+		while getReelGui() and os.clock() < untilClose and state.alive and state.armed do
+			task.wait(0.05)
+		end
+		task.wait(CFG.postCatchDelay)
+	end
 	state.stage = "idle"
 	mouseRelease()
 	return true
 end
 
 -- ======================================================================
--- UI
+-- UI (draggable header, low-churn refresh)
 -- ======================================================================
 local ROWS = {
 	{ key = "autoFish", label = "Auto fish", hotkey = "F" },
@@ -826,7 +856,8 @@ local ROWS = {
 	{ key = "speed", label = "Speed boost", hotkey = "K" },
 }
 
-local refreshUi, setArmed, setOption
+local refreshRows, refreshUi, setArmed, setOption
+local dragState = { active = false, offsetX = 0, offsetY = 0 }
 
 local function guiParent()
 	if type(gethui) == "function" then
@@ -838,6 +869,106 @@ local function guiParent()
 	local ok, core = pcall(function() return game:GetService("CoreGui") end)
 	if ok and core then return core end
 	return nil
+end
+
+local function refreshRows()
+	local ui = state.ui
+	if not ui then return end
+	for i = 1, #ROWS do
+		local row = ROWS[i]
+		local btn = ui.rows[row.key]
+		if btn then
+			local on = CFG[row.key] and true or false
+			local text = string.format("  [%s]  %-12s  %s", row.hotkey, row.label, on and "ON" or "OFF")
+			if btn.Text ~= text then btn.Text = text end
+			local wantBg = on and Color3.fromRGB(20, 44, 38) or Color3.fromRGB(18, 23, 32)
+			local wantFg = on and Color3.fromRGB(140, 240, 190) or Color3.fromRGB(165, 178, 192)
+			if btn.BackgroundColor3 ~= wantBg then btn.BackgroundColor3 = wantBg end
+			if btn.TextColor3 ~= wantFg then btn.TextColor3 = wantFg end
+		end
+	end
+end
+
+function refreshUi(force)
+	local ui = state.ui
+	if not ui or not ui.gui then return end
+	local status = string.format("stage %-9s armed %s", state.stage, state.armed and "ON" or "off")
+	if status ~= ui.status.Text then ui.status.Text = status end
+	local extra = state.lastError ~= "" and ("  ! " .. state.lastError) or ""
+	local stats = string.format("casts %d  catches %d  fails %d  shakes %d%s", state.casts, state.catches, state.fails, state.shakes, extra)
+	if #stats > 56 then stats = string.sub(stats, 1, 56) end
+	if stats ~= ui.stats.Text then ui.stats.Text = stats end
+	if force then refreshRows() end
+end
+
+function setArmed(on)
+	CFG.autoFish = on and true or false
+	state.armed = CFG.autoFish
+	if state.armed then
+		state.workerRun = state.workerRun + 1
+		local run = state.workerRun
+		state.errorStreak = 0
+		task.spawn(function()
+			while state.alive and state.armed and state.workerRun == run do
+				local ok, err = pcall(runCycle)
+				if ok then
+					state.errorStreak = 0
+				else
+					state.errorStreak = state.errorStreak + 1
+					state.lastError = tostring(err)
+					mouseRelease()
+					if state.errorStreak >= 5 then
+						state.armed = false
+						CFG.autoFish = false
+						state.stage = "idle"
+						clearShakeSelection()
+						log("stopped after 5 errors: " .. state.lastError)
+						break
+					end
+				end
+				if state.alive and state.armed and state.workerRun == run then
+					state.stage = "resting"
+					task.wait(randRange(CFG.postCastDelayMin, CFG.postCastDelayMax))
+				end
+			end
+			if state.workerRun == run then
+				state.stage = "idle"
+				mouseRelease()
+				refreshUi(true)
+			end
+		end)
+		notify("auto fish ON")
+	else
+		state.workerRun = state.workerRun + 1
+		state.stage = "idle"
+		mouseRelease()
+		clearShakeSelection()
+		notify("auto fish off")
+	end
+	refreshUi(true)
+end
+
+function setOption(key, value)
+	value = value and true or false
+	if key == "autoFish" then
+		setArmed(value)
+		return
+	elseif key == "autoShake" then
+		CFG.autoShake = value
+		if not value then clearShakeSelection() end
+	elseif key == "equipRod" then
+		CFG.equipRod = value
+		if value then equipRod() end
+	elseif key == "bobberEsp" then
+		CFG.bobberEsp = value
+		state.bobberAt = 0
+		if value then updateEsp() else clearEsp() end
+	elseif key == "speed" then
+		CFG.speed = value
+		applySpeed()
+	end
+	refreshRows()
+	refreshUi(false)
 end
 
 local function buildGui()
@@ -863,7 +994,7 @@ local function buildGui()
 
 	local panel = Instance.new("Frame")
 	panel.Name = "Panel"
-	panel.Size = UDim2.fromOffset(300, 268)
+	panel.Size = UDim2.fromOffset(300, 272)
 	panel.Position = UDim2.new(1, -18, 1, -18)
 	panel.AnchorPoint = Vector2.new(1, 1)
 	panel.BackgroundColor3 = Color3.fromRGB(9, 12, 17)
@@ -881,8 +1012,8 @@ local function buildGui()
 	stroke.Parent = panel
 
 	local title = Instance.new("TextLabel")
-	title.Size = UDim2.new(1, -20, 0, 22)
-	title.Position = UDim2.fromOffset(12, 8)
+	title.Size = UDim2.new(1, -20, 0, 20)
+	title.Position = UDim2.fromOffset(12, 7)
 	title.BackgroundTransparency = 1
 	title.Font = Enum.Font.Code
 	title.TextSize = 14
@@ -893,14 +1024,35 @@ local function buildGui()
 
 	local hint = Instance.new("TextLabel")
 	hint.Size = UDim2.new(1, -20, 0, 14)
-	hint.Position = UDim2.fromOffset(12, 28)
+	hint.Position = UDim2.fromOffset(12, 26)
 	hint.BackgroundTransparency = 1
 	hint.Font = Enum.Font.Code
 	hint.TextSize = 10
 	hint.TextXAlignment = Enum.TextXAlignment.Left
 	hint.TextColor3 = Color3.fromRGB(105, 120, 140)
-	hint.Text = "RightShift menu | End unload | F10 probe"
+	hint.Text = "drag header to move | RightShift | End unload"
 	hint.Parent = panel
+
+	-- transparent drag handle over the header
+	local drag = Instance.new("TextButton")
+	drag.Name = "DragHeader"
+	drag.Size = UDim2.new(1, -12, 0, 36)
+	drag.Position = UDim2.fromOffset(6, 4)
+	drag.BackgroundTransparency = 1
+	drag.Text = ""
+	drag.AutoButtonColor = false
+	drag.Parent = panel
+	drag.InputBegan:Connect(function(input)
+		local t = input and input.UserInputType
+		if t ~= Enum.UserInputType.MouseButton1 and t ~= Enum.UserInputType.Touch then return end
+		local ok, pos = pcall(function() return panel.AbsolutePosition end)
+		if not ok or not pos then return end
+		panel.AnchorPoint = Vector2.new(0, 0)
+		panel.Position = UDim2.fromOffset(pos.X, pos.Y)
+		dragState.active = true
+		dragState.offsetX = (input.Position and input.Position.X or pos.X) - pos.X
+		dragState.offsetY = (input.Position and input.Position.Y or pos.Y) - pos.Y
+	end)
 
 	local status = Instance.new("TextLabel")
 	status.Size = UDim2.new(1, -20, 0, 16)
@@ -921,7 +1073,7 @@ local function buildGui()
 	stats.TextSize = 11
 	stats.TextXAlignment = Enum.TextXAlignment.Left
 	stats.TextColor3 = Color3.fromRGB(150, 165, 180)
-	stats.Text = "casts 0  reels 0"
+	stats.Text = "casts 0  catches 0"
 	stats.Parent = panel
 
 	local rowMap = {}
@@ -952,7 +1104,7 @@ local function buildGui()
 
 	local footer = Instance.new("TextLabel")
 	footer.Size = UDim2.new(1, -20, 0, 14)
-	footer.Position = UDim2.fromOffset(12, 246)
+	footer.Position = UDim2.fromOffset(12, 250)
 	footer.BackgroundTransparency = 1
 	footer.Font = Enum.Font.Code
 	footer.TextSize = 10
@@ -964,6 +1116,7 @@ local function buildGui()
 	state.gui = gui
 	state.ui = {
 		gui = gui,
+		panel = panel,
 		status = status,
 		stats = stats,
 		rows = rowMap,
@@ -973,94 +1126,35 @@ local function buildGui()
 	log("panel mounted")
 end
 
-function refreshUi(force)
-	if not state.ui or not state.ui.gui then return end
+-- drag move / release on the shared input service
+track(UserInputService.InputChanged:Connect(function(input)
+	if not dragState.active then return end
+	local t = input and input.UserInputType
+	if t ~= Enum.UserInputType.MouseMovement and t ~= Enum.UserInputType.Touch then return end
 	local ui = state.ui
-	ui.status.Text = string.format("stage %-9s armed %s", state.stage, state.armed and "ON" or "off")
-	local extra = state.lastError ~= "" and ("  ! " .. state.lastError) or ""
-	ui.stats.Text = string.format("casts %d  reels %d  fails %d  shakes %d%s", state.casts, state.reels, state.fails, state.shakes, extra)
-	if #ui.stats.Text > 44 then ui.stats.Text = string.sub(ui.stats.Text, 1, 44) end
-	for i = 1, #ROWS do
-		local row = ROWS[i]
-		local btn = ui.rows[row.key]
-		if btn then
-			local on = CFG[row.key] and true or false
-			btn.Text = string.format("  [%s]  %-12s  %s", row.hotkey, row.label, on and "ON" or "OFF")
-			if on then
-				btn.TextColor3 = Color3.fromRGB(140, 240, 190)
-				btn.BackgroundColor3 = Color3.fromRGB(20, 44, 38)
-			else
-				btn.TextColor3 = Color3.fromRGB(165, 178, 192)
-				btn.BackgroundColor3 = Color3.fromRGB(18, 23, 32)
-			end
-		end
-	end
-end
+	if not (ui and ui.panel and ui.panel.Parent) then dragState.active = false; return end
+	local vp = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize
+	local vw = (vp and vp.X) or 1280
+	local vh = (vp and vp.Y) or 720
+	local p = input.Position
+	local px = (p and p.X or 0) - dragState.offsetX
+	local py = (p and p.Y or 0) - dragState.offsetY
+	local size = ui.panel.AbsoluteSize
+	local w = (size and size.X > 0) and size.X or 300
+	local h = (size and size.Y > 0) and size.Y or 272
+	px = clamp(px, 0, math.max(0, vw - w))
+	py = clamp(py, 0, math.max(0, vh - h))
+	ui.panel.AnchorPoint = Vector2.new(0, 0)
+	ui.panel.Position = UDim2.fromOffset(px, py)
+end))
 
-function setArmed(on)
-	CFG.autoFish = on and true or false
-	state.armed = CFG.autoFish
-	if state.armed then
-		state.workerRun = state.workerRun + 1
-		local run = state.workerRun
-		state.errorStreak = 0
-		task.spawn(function()
-			while state.alive and state.armed and state.workerRun == run do
-				local ok, err = pcall(runCycle)
-				if ok then
-					state.errorStreak = 0
-				else
-					state.errorStreak = state.errorStreak + 1
-					state.lastError = tostring(err)
-					mouseRelease()
-					if state.errorStreak >= 5 then
-						state.armed = false
-						CFG.autoFish = false
-						state.stage = "idle"
-						log("stopped after 5 errors: " .. state.lastError)
-						break
-					end
-				end
-				if state.alive and state.armed and state.workerRun == run then
-					state.stage = "resting"
-					task.wait(randRange(CFG.castDelayMin, CFG.castDelayMax))
-				end
-			end
-			if state.workerRun == run then
-				state.stage = "idle"
-				mouseRelease()
-				refreshUi(true)
-			end
-		end)
-		notify("auto fish ON")
-	else
-		state.workerRun = state.workerRun + 1
-		state.stage = "idle"
-		mouseRelease()
-		notify("auto fish off")
+track(UserInputService.InputEnded:Connect(function(input)
+	if not dragState.active then return end
+	local t = input and input.UserInputType
+	if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+		dragState.active = false
 	end
-	refreshUi(true)
-end
-
-function setOption(key, value)
-	value = value and true or false
-	if key == "autoFish" then
-		setArmed(value)
-		return
-	elseif key == "autoShake" then
-		CFG.autoShake = value
-	elseif key == "equipRod" then
-		CFG.equipRod = value
-		if value then equipRod() end
-	elseif key == "bobberEsp" then
-		CFG.bobberEsp = value
-		if not value then clearEsp() end
-	elseif key == "speed" then
-		CFG.speed = value
-		applySpeed()
-	end
-	refreshUi(true)
-end
+end))
 
 -- ======================================================================
 -- probe dump (F10)
@@ -1068,53 +1162,65 @@ end
 local function probe()
 	log("--- probe ---")
 	log(string.format("place %s universe %s game %s", tostring(game.PlaceId), tostring(game.GameId), tostring(game.Name)))
-	local gui = playerGui()
-	if gui then
+	local pg = playerGui()
+	if pg then
 		local printed = 0
+		local function describe(child)
+			local extra = ""
+			if child:IsA("GuiObject") then
+				local size = child.AbsoluteSize
+				local pos = child.AbsolutePosition
+				extra = string.format(" [%s] %dx%d @%d,%d%s",
+					child.ClassName,
+					size and size.X or 0, size and size.Y or 0,
+					pos and pos.X or 0, pos and pos.Y or 0,
+					(child.Visible == false) and " hidden" or "")
+				if child:IsA("TextButton") then extra = extra .. " text=" .. tostring(child.Text) end
+			else
+				extra = " [" .. tostring(child.ClassName) .. "]"
+			end
+			return extra
+		end
 		local function walk(inst, depth)
-			if printed >= 60 or depth > 4 then return end
+			if printed >= 110 or depth > 5 then return end
 			local children = inst:GetChildren()
 			for i = 1, #children do
 				local child = children[i]
-				if printed >= 60 then return end
+				if printed >= 110 then return end
 				printed = printed + 1
-				local extra = ""
-				if child:IsA("GuiObject") then
-					local size = child.AbsoluteSize
-					extra = string.format(" [%s] %dx%d%s", child.ClassName, size.X, size.Y, child.Visible and "" or " hidden")
-					if child:IsA("TextButton") then extra = extra .. " text=" .. tostring(child.Text) end
-				else
-					extra = " [" .. tostring(child.ClassName) .. "]"
-				end
-				print("[fisch:probe] " .. string.rep("  ", depth) .. child.Name .. extra)
+				print("[fisch:probe] " .. string.rep("  ", depth) .. child.Name .. describe(child))
 				walk(child, depth + 1)
 			end
 		end
-		walk(gui, 0)
+		walk(pg, 0)
 	end
-	local origin = rootPart()
-	if origin then
-		local shown = 0
-		local all = Workspace:GetDescendants()
-		for i = 1, #all do
-			local d = all[i]
-			if shown >= 25 then break end
-			if d:IsA("BasePart") and matchesAny(d.Name, PATTERNS.bobber) then
-				shown = shown + 1
-				local dist = (d.Position - origin.Position).Magnitude
-				print(string.format("[fisch:probe] bobber-candidate %s [%s] %.1f studs", d:GetFullName(), d.ClassName, dist))
+	local hrp = rootPart()
+	if hrp then
+		local power = hrp:FindFirstChild("power")
+		log("hrp.power: " .. (power and tostring(power.ClassName) or "MISSING"))
+		if power then
+			local bar = power:FindFirstChild("bar", true)
+			if bar then
+				local ok, v = pcall(function() return bar.Size.Y.Scale end)
+				log("power.bar found, sizeY.scale=" .. tostring(ok and v or "?"))
+			else
+				log("power.bar missing")
 			end
 		end
-		if shown == 0 then log("no bobber-named parts right now (cast first, then F10)") end
 	end
-	local h = humanoid()
-	log(string.format("humanoid walk=%s jump=%s health=%s", tostring(h and h.WalkSpeed), tostring(h and h.JumpPower), tostring(h and h.Health)))
+	local c = character()
+	if c then
+		local tool = c:FindFirstChildWhichIsA("Tool")
+		log("equipped tool: " .. (tool and tool.Name or "none"))
+	end
 	local backpack = localPlayer:FindFirstChildOfClass("Backpack")
 	if backpack then
 		local tools = backpack:GetChildren()
+		local names = {}
 		for i = 1, #tools do
-			if tools[i]:IsA("Tool") then log("backpack tool: " .. tools[i].Name) end
+			if tools[i]:IsA("Tool") then names[#names + 1] = tools[i].Name end
 		end
+		log("backpack tools: " .. (#names > 0 and table.concat(names, ", ") or "none"))
 	end
 	log("--- end probe ---")
 end
@@ -1128,7 +1234,9 @@ local function unload()
 	state.armed = false
 	CFG.autoFish = false
 	state.workerRun = state.workerRun + 1
+	dragState.active = false
 	mouseRelease()
+	clearShakeSelection()
 	CFG.speed = false
 	applySpeed()
 	clearEsp()
@@ -1148,7 +1256,7 @@ end
 env.__fischBenchUnload = unload
 
 -- ======================================================================
--- hotkeys + render loop + boot
+-- hotkeys, light refresh loop, boot
 -- ======================================================================
 local KEY_ACTIONS = {
 	[Enum.KeyCode.F] = function() setOption("autoFish", not CFG.autoFish) end,
@@ -1188,17 +1296,17 @@ track(RunService.RenderStepped:Connect(function(dt)
 	refreshAcc = refreshAcc + dt
 	espAcc = espAcc + dt
 	speedAcc = speedAcc + dt
-	if espAcc >= 0.1 then
+	if refreshAcc >= CFG.uiRefresh then
+		refreshAcc = 0
+		refreshUi(false)
+	end
+	if espAcc >= CFG.espEvery then
 		espAcc = 0
-		pcall(updateEsp)
+		if CFG.bobberEsp then pcall(updateEsp) end
 	end
 	if speedAcc >= 0.5 then
 		speedAcc = 0
 		if CFG.speed or state.savedSpeed then pcall(applySpeed) end
-	end
-	if refreshAcc >= CFG.uiRefresh then
-		refreshAcc = 0
-		refreshUi(false)
 	end
 end))
 
@@ -1207,16 +1315,16 @@ if CFG.equipRod then pcall(equipRod) end
 applySpeed()
 refreshUi(true)
 
--- next cast retune hooks
-local api = {}
-api.CFG = CFG
-api.PATTERNS = PATTERNS
-api.state = state
-api.setArmed = setArmed
-api.setOption = setOption
-api.probe = probe
-api.findBobber = findBobber
-api.unload = unload
+local api = {
+	CFG = CFG,
+	PATTERNS = PATTERNS,
+	state = state,
+	setArmed = setArmed,
+	setOption = setOption,
+	probe = probe,
+	findBobber = findBobber,
+	unload = unload,
+}
 env.__fischBench = api
 
 log(string.format("v%s loaded - place %s universe %s", VERSION, tostring(game.PlaceId), tostring(game.GameId)))

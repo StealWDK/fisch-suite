@@ -11,7 +11,7 @@
 --
 -- Defaults: everything OFF at boot except Equip rod and Auto shake.
 
-local VERSION = "3.1 beta"
+local VERSION = "3.1.1 beta"
 local UNIVERSE_ID = 5750914919
 local PLACE_IDS = { [16732694052] = true }
 
@@ -1058,7 +1058,8 @@ local function createDirector(ctx)
     local D = {status = "Scan to load game data", questStatus = "Not scanned", shopStatus = "No purchase pending",
         target = nil, targetFish = nil, quests = {}, catalogue = {}, reserve = 500,
         modes = {autoQuest=false, autoBest=false, autoSail=false, autoBuy=false},
-        pending = nil, keys = {}, lastScan = -100, lastBuy = -100, halted = false, generation = 0}
+        pending = nil, keys = {}, lastScan = -100, lastBuy = -100, halted = false, generation = 0,
+        diagnostics = {}}
     local RS, player, world = ctx.storage, ctx.player, ctx.workspace
     local fishData, rodData, itemData = {}, {}, {}
     local loaded, scanBusy = false, false
@@ -1153,10 +1154,30 @@ local function createDirector(ctx)
         return best
     end
     local function library(name)
-        local module = at(RS, "modules", "library", name)
-        if not module or not module:IsA("ModuleScript") then return {} end
-        local ok, result = pcall(require, module)
-        return ok and type(result) == "table" and result or {}
+        local candidates={
+            {root=at(RS,"shared","modules","library"),path="shared.modules.library."..name},
+            {root=at(RS,"modules","library"),path="modules.library."..name},
+        }
+        local errors={}
+        for _,candidate in ipairs(candidates) do
+            local module=candidate.root and candidate.root:FindFirstChild(name)
+            if module and module:IsA("ModuleScript") then
+                local ok,result=pcall(require,module)
+                if ok and type(result)=="table" then
+                    local nested=result[({fish="Fish",rods="Rods",items="Items"})[name]]
+                    local data=type(nested)=="table" and nested or result
+                    if next(data)~=nil then
+                        D.diagnostics[name]=candidate.path.." loaded"
+                        return data
+                    end
+                    errors[#errors+1]=candidate.path.." returned an empty table"
+                else
+                    errors[#errors+1]=candidate.path..": "..(ok and "returned "..type(result) or tostring(result):sub(1,180))
+                end
+            else errors[#errors+1]=candidate.path.." missing" end
+        end
+        D.diagnostics[name]=table.concat(errors,"; ")
+        return {}
     end
     local function refreshCatalogue()
         local rows = {}
@@ -1368,7 +1389,14 @@ local function createDirector(ctx)
                     loaded=next(fishData)~=nil and next(rodData)~=nil
                 end
                 refreshCatalogue(); readQuests()
-                if not D.halted then D.status=loaded and "Live catalogue loaded; modes are opt-in" or "Game data modules unavailable; automatic planning paused" end
+                if not D.halted then
+                    local missing={}
+                    if next(fishData)==nil then missing[#missing+1]="fish" end
+                    if next(rodData)==nil then missing[#missing+1]="rods" end
+                    D.status=loaded and "Live catalogue loaded; modes are opt-in"
+                        or "Could not load "..table.concat(missing,", ").." data · F10 for exact error"
+                    for name,detail in pairs(D.diagnostics) do print("[fisch:data] "..name..": "..detail) end
+                end
             end)
             if not ok then D.status="Scan failed: "..tostring(err) end
             scanBusy=false; D.lastScan=os.clock()
@@ -2009,6 +2037,7 @@ end
 probe = function()
 	if not state.alive then return end
 	log("--- probe ---")
+    for name, detail in pairs(director.diagnostics) do log("data "..name..": "..detail) end
 	log(string.format("place %s universe %s game %s", tostring(game.PlaceId), tostring(game.GameId), tostring(game.Name)))
 	local pg = playerGui()
 	if pg then

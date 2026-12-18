@@ -1,15 +1,17 @@
--- fisch bench kit v2.2 -- one file, input-sim only
+-- fisch bench kit v2.3 -- one file, input-sim + merchant sell buttons
 -- Roblox Fisch: place 16732694052, universe 5750914919
--- No game remotes are fired. Cast, shake, reel and menu drag go through
--- simulated mouse/keyboard input, same lane a desktop macro uses.
+-- Cast, shake and reel go through simulated input only. Shake taps Return
+-- plus local Activated handlers; it never moves the cursor or clicks the
+-- hopping shake button (that moved the camera and could hit Leave).
+-- Sell buttons invoke the merchant's own sell remotes directly.
 --
 -- Menu: RightShift (toggle) | drag the header to move it
 --       F auto fish | G auto shake | H equip rod | J bobber ESP | K speed
---       F10 probe dump | End or Terminate button unloads
+--       L sell all | P sell held | F10 probe dump | End or Terminate unloads
 --
 -- Defaults: everything OFF at boot except Equip rod and Auto shake.
 
-local VERSION = "2.2"
+local VERSION = "2.3"
 local UNIVERSE_ID = 5750914919
 local PLACE_IDS = { [16732694052] = true }
 
@@ -25,11 +27,7 @@ do
 	if ok then VirtualInput = service end
 end
 
-local VirtualUser = nil
-do
-	local ok, service = pcall(function() return game:GetService("VirtualUser") end)
-	if ok then VirtualUser = service end
-end
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local function isFisch()
 	if game.GameId == UNIVERSE_ID then return true end
@@ -119,6 +117,8 @@ local state = {
 	mouseShakes = 0,
 	signalShakes = 0,
 	shakeTick = 0,
+	sells = 0,
+	lastSell = 0,
 	startedAt = os.clock(),
 	mouseDown = false,
 	mx = 0,
@@ -422,20 +422,6 @@ local function tapReturn()
 	return sent
 end
 
-local function executorMouseClick(cx, cy)
-	if type(mousemoveabs) ~= "function" then return false end
-	pcall(mousemoveabs, math.floor(cx + 0.5), math.floor(cy + 0.5))
-	if type(mouse1click) == "function" then
-		return pcall(mouse1click)
-	end
-	if type(mouse1press) == "function" and type(mouse1release) == "function" then
-		local ok = pcall(mouse1press)
-		pcall(mouse1release)
-		return ok
-	end
-	return false
-end
-
 local function fireActivated(btn)
 	if not btn then return false end
 	local fired = false
@@ -459,6 +445,10 @@ local function fireActivated(btn)
 	return fired
 end
 
+-- Shake uses keyboard + local signal only. No cursor movement and no synthetic
+-- clicks: the shake button hops to random screen spots (sometimes over the
+-- Roblox topbar), and clicking those coordinates both drags the camera and can
+-- land on Leave/disconnect. Return is what LureShakeController actually binds.
 local function shakeOnce()
 	local gui = findShakeGui()
 	if not gui then return false end
@@ -473,31 +463,6 @@ local function shakeOnce()
 		did = true
 	end
 
-	local cx, cy = buttonCenter(btn)
-	if cx and cy then
-		-- Secondary: VIM mouse click at the button's current center.
-		if tick % 2 == 1 then
-			if mouseClick(cx, cy, 0.012) then
-				state.mouseShakes = state.mouseShakes + 1
-				did = true
-			end
-		elseif tick % 4 == 2 and VirtualUser then
-			local ok = pcall(function()
-				VirtualUser:Button1Down(Vector2.new(cx, cy))
-				VirtualUser:Button1Up(Vector2.new(cx, cy))
-			end)
-			if ok then
-				state.mouseShakes = state.mouseShakes + 1
-				did = true
-			end
-		elseif tick % 4 == 0 then
-			-- Tertiary: executor cursor click (moves the real cursor briefly).
-			if executorMouseClick(cx, cy) then
-				state.mouseShakes = state.mouseShakes + 1
-				did = true
-			end
-		end
-	end
 	-- Backup: invoke the local Activated handlers directly when the executor
 	-- exposes firesignal/getconnections.
 	if tick % 3 == 0 and fireActivated(btn) then
@@ -894,8 +859,106 @@ local function updateEsp()
 end
 
 -- ======================================================================
+-- sell: hit the merchant remotes from anywhere, no travel needed
+--   all  -> merchant.sellall / events.SellAll / events.selleverything
+--   held -> merchant.sell    / events.Sell
+-- ======================================================================
+local function unlua(args)
+	local u = table.unpack or unpack
+	return u(args or {})
+end
+
+local function sellInvoke(remote)
+	if not remote then return false, "nil" end
+	local ok, err = pcall(function()
+		if remote:IsA("RemoteFunction") then
+			remote:InvokeServer(unlua())
+		elseif remote:IsA("RemoteEvent") then
+			remote:FireServer(unlua())
+		elseif type(remote.InvokeServer) == "function" then
+			remote:InvokeServer()
+		end
+	end)
+	return ok, err
+end
+
+local function merchantFolder()
+	local world = Workspace:FindFirstChild("world")
+	if not world then return nil end
+	return world:FindFirstChild("npcs")
+end
+
+local function sellTargets(kind)
+	local list, seen = {}, {}
+	local function add(inst)
+		if inst and not seen[inst] then
+			seen[inst] = true
+			list[#list + 1] = inst
+		end
+	end
+	local npcs = merchantFolder()
+	if npcs then
+		local kids = npcs:GetChildren()
+		for i = 1, #kids do
+			local m = kids[i]:FindFirstChild("merchant")
+			if m then
+				local direct = m:FindFirstChild(kind == "held" and "sell" or "sellall")
+				add(direct)
+				if not direct then
+					local sub = m:GetChildren()
+					for j = 1, #sub do
+						local n = sub[j].Name:lower()
+						if n:find("sell", 1, true) then
+							if kind == "held" and not n:find("all", 1, true) then add(sub[j]) end
+							if kind ~= "held" and n:find("all", 1, true) then add(sub[j]) end
+						end
+					end
+				end
+			end
+		end
+	end
+	local events = ReplicatedStorage:FindFirstChild("events")
+	if events then
+		local names = kind == "held"
+			and { "Sell", "sell", "SellHand", "sellhand" }
+			or { "SellAll", "sellall", "selleverything", "SellEverything" }
+		for i = 1, #names do add(events:FindFirstChild(names[i])) end
+	end
+	return list
+end
+
+local function doSell(kind)
+	local targets = sellTargets(kind)
+	if #targets == 0 then
+		state.lastError = "no sell remote found"
+		notify("sell: no remote found")
+		return false
+	end
+	local sent, lastErr = 0, nil
+	for i = 1, #targets do
+		local ok, err = sellInvoke(targets[i])
+		if ok then sent = sent + 1 else lastErr = err end
+	end
+	if sent == 0 then
+		state.lastError = "sell rejected: " .. tostring(lastErr)
+		notify("sell: rejected")
+		return false
+	end
+	state.lastError = ""
+	state.sells = state.sells + 1
+	state.lastSell = os.clock()
+	notify(string.format("sold (%s) via %d remote%s", kind, sent, sent == 1 and "" or "s"))
+	return true
+end
+
+local function sellAll() return doSell("all") end
+local function sellHeld() return doSell("held") end
+
+-- ======================================================================
 -- one full cast -> shake -> reel cycle
 -- ======================================================================
+
+
 local function runCycle()
 	if CFG.equipRod then equipRod() end
 	local h = humanoid()
@@ -997,7 +1060,7 @@ function refreshUi(force)
 	local status = string.format("stage %-9s armed %s", state.stage, state.armed and "ON" or "off")
 	if status ~= ui.status.Text then ui.status.Text = status end
 	local extra = state.lastError ~= "" and ("  ! " .. state.lastError) or ""
-	local stats = string.format("casts %d  catches %d  fails %d  shakes %d%s", state.casts, state.catches, state.fails, state.shakes, extra)
+	local stats = string.format("casts %d  catches %d  fails %d  shakes %d  sells %d%s", state.casts, state.catches, state.fails, state.shakes, state.sells, extra)
 	if #stats > 56 then stats = string.sub(stats, 1, 56) end
 	if stats ~= ui.stats.Text then ui.stats.Text = stats end
 	if force then refreshRows() end
@@ -1095,7 +1158,7 @@ local function buildGui()
 
 	local panel = Instance.new("Frame")
 	panel.Name = "Panel"
-	panel.Size = UDim2.fromOffset(300, 306)
+	panel.Size = UDim2.fromOffset(300, 300)
 	panel.Position = UDim2.new(1, -18, 1, -18)
 	panel.AnchorPoint = Vector2.new(1, 1)
 	panel.BackgroundColor3 = Color3.fromRGB(9, 12, 17)
@@ -1131,7 +1194,7 @@ local function buildGui()
 	hint.TextSize = 10
 	hint.TextXAlignment = Enum.TextXAlignment.Left
 	hint.TextColor3 = Color3.fromRGB(105, 120, 140)
-	hint.Text = "drag header to move | RightShift hide | End unload"
+	hint.Text = "drag header | RightShift hide | L sell all | P sell held"
 	hint.Parent = panel
 
 	-- transparent drag handle over the header
@@ -1182,8 +1245,8 @@ local function buildGui()
 		local row = ROWS[i]
 		local btn = Instance.new("TextButton")
 		btn.Name = "Row_" .. row.key
-		btn.Size = UDim2.new(1, -20, 0, 26)
-		btn.Position = UDim2.fromOffset(10, 86 + (i - 1) * 30)
+		btn.Size = UDim2.new(1, -20, 0, 24)
+		btn.Position = UDim2.fromOffset(10, 86 + (i - 1) * 26)
 		btn.BackgroundColor3 = Color3.fromRGB(18, 23, 32)
 		btn.BackgroundTransparency = 0.05
 		btn.AutoButtonColor = false
@@ -1203,10 +1266,33 @@ local function buildGui()
 		rowMap[row.key] = btn
 	end
 
+	local function makeSellBtn(name, text, x, w, fn)
+		local b = Instance.new("TextButton")
+		b.Name = name
+		b.Size = UDim2.new(0, w, 0, 24)
+		b.Position = UDim2.fromOffset(x, 220)
+		b.BackgroundColor3 = Color3.fromRGB(22, 34, 44)
+		b.BackgroundTransparency = 0.05
+		b.AutoButtonColor = false
+		b.BorderSizePixel = 0
+		b.Font = Enum.Font.Code
+		b.TextSize = 12
+		b.TextColor3 = Color3.fromRGB(150, 225, 255)
+		b.Text = text
+		b.Parent = panel
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 6)
+		c.Parent = b
+		b.MouseButton1Click:Connect(function() task.spawn(fn) end)
+		return b
+	end
+	local sellAllBtn = makeSellBtn("SellAll", "  Sell all  [L]", 10, 135, sellAll)
+	local sellHeldBtn = makeSellBtn("SellHeld", "  Sell held [P]", 155, 135, sellHeld)
+
 	local termBtn = Instance.new("TextButton")
 	termBtn.Name = "Terminate"
-	termBtn.Size = UDim2.new(1, -20, 0, 26)
-	termBtn.Position = UDim2.fromOffset(10, 238)
+	termBtn.Size = UDim2.new(1, -20, 0, 24)
+	termBtn.Position = UDim2.fromOffset(10, 250)
 	termBtn.BackgroundColor3 = Color3.fromRGB(46, 18, 22)
 	termBtn.BackgroundTransparency = 0.05
 	termBtn.AutoButtonColor = false
@@ -1227,13 +1313,13 @@ local function buildGui()
 
 	local footer = Instance.new("TextLabel")
 	footer.Size = UDim2.new(1, -20, 0, 14)
-	footer.Position = UDim2.fromOffset(12, 286)
+	footer.Position = UDim2.fromOffset(12, 278)
 	footer.BackgroundTransparency = 1
 	footer.Font = Enum.Font.Code
 	footer.TextSize = 10
 	footer.TextXAlignment = Enum.TextXAlignment.Left
 	footer.TextColor3 = Color3.fromRGB(95, 108, 125)
-	footer.Text = "input-sim only | no remotes"
+	footer.Text = "shake: Return only | sell remotes on L / P"
 	footer.Parent = panel
 
 	state.gui = gui
@@ -1244,6 +1330,8 @@ local function buildGui()
 		stats = stats,
 		rows = rowMap,
 		terminate = termBtn,
+		sellAll = sellAllBtn,
+		sellHeld = sellHeldBtn,
 		hidden = false,
 	}
 	refreshUi(true)
@@ -1410,6 +1498,8 @@ local KEY_ACTIONS = {
 	[Enum.KeyCode.H] = function() setOption("equipRod", not CFG.equipRod) end,
 	[Enum.KeyCode.J] = function() setOption("bobberEsp", not CFG.bobberEsp) end,
 	[Enum.KeyCode.K] = function() setOption("speed", not CFG.speed) end,
+	[Enum.KeyCode.L] = function() sellAll() end,
+	[Enum.KeyCode.P] = function() sellHeld() end,
 	[Enum.KeyCode.F10] = function() probe() end,
 }
 
@@ -1469,9 +1559,11 @@ local api = {
 	setOption = setOption,
 	probe = probe,
 	findBobber = findBobber,
+	sellAll = sellAll,
+	sellHeld = sellHeld,
 	unload = unload,
 }
 env.__fischBench = api
 
 log(string.format("v%s loaded - place %s universe %s", VERSION, tostring(game.PlaceId), tostring(game.GameId)))
-log("F auto fish | G shake | H equip rod | J bobber ESP | K speed | RightShift menu | End unload")
+log("F auto fish | G shake | H equip rod | J bobber ESP | K speed | L sell all | P sell held | RightShift menu | End unload")

@@ -11,7 +11,7 @@
 --
 -- Defaults: everything OFF at boot except Equip rod and Auto shake.
 
-local VERSION = "3.1.2 beta"
+local VERSION = "3.2 beta"
 local UNIVERSE_ID = 5750914919
 local PLACE_IDS = { [16732694052] = true }
 
@@ -1474,9 +1474,9 @@ local bundledFish={
 -- A single coordinator owns navigation, quest work and purchase requests.
 -- Public integration references and limits are documented in fisch_automation_notes.md.
 local function createDirector(ctx)
-    local D = {status = "Scan to load game data", questStatus = "Not scanned", shopStatus = "No purchase pending",
-        target = nil, targetFish = nil, quests = {}, catalogue = {}, reserve = 500,
-        modes = {autoQuest=false, autoBest=false, autoSail=false, autoBuy=false},
+    local D = {status = "Scan to load game data", shopStatus = "No purchase pending",
+        target = nil, targetFish = nil, catalogue = {}, reserve = 500,
+        modes = { autoBest=false, autoSail=false, autoBuy=false},
         pending = nil, keys = {}, lastScan = -100, lastBuy = -100, halted = false, generation = 0,
         diagnostics = {}}
     local RS, player, world = ctx.storage, ctx.player, ctx.workspace
@@ -1680,54 +1680,6 @@ local function createDirector(ctx)
     function D.buySelected(index)
         return request(D.catalogue[index])
     end
-    local function fishInInventory(name)
-        local result
-        local containers={}
-        if player.Character then containers[#containers+1]=player.Character end
-        local bag=player:FindFirstChildOfClass("Backpack")
-        if bag then containers[#containers+1]=bag end
-        for _, parent in ipairs(containers) do
-            if parent then
-                for _, child in ipairs(parent:GetChildren()) do
-                    if child:IsA("Tool") and normal(child.Name) == normal(name) then result = child end
-                end
-            end
-        end
-        return result
-    end
-    local function readQuests()
-        local found, seen = {}, {}
-        local function inspect(node)
-            if #found>=30 then return end
-            if not (node:IsA("TextLabel") or node:IsA("TextButton")) or not ctx.shown(node) then return end
-            local ancestor, isQuest = node, false
-            for _=1,8 do
-                if not ancestor then break end
-                if ancestor == ctx.gui() then return end
-                local name = normal(ancestor.Name)
-                if name:find("quest",1,true) or name:find("objective",1,true) then isQuest=true end
-                ancestor = ancestor.Parent
-            end
-            local text = tostring(node.Text or "")
-            if not isQuest or #text < 3 or seen[text] then return end
-            seen[text] = true
-            local objective = {text=text, status="unsupported", fish=nil}
-            local current, total = text:match("(%d+)%s*/%s*(%d+)")
-            if current and total and tonumber(total)>0 and tonumber(current)>=tonumber(total) then objective.status="ready" end
-            local cleaned = normal(text)
-            for species in pairs(fishData) do
-                if type(species)=="string" and #normal(species)>3 and cleaned:find(normal(species),1,true) then
-                    if not objective.fish or #species > #objective.fish then objective.fish=species end
-                end
-            end
-            if objective.fish and objective.status~="ready" then objective.status="catch" end
-            if cleaned:find("usingbait",1,true) then objective.bait=true; objective.status="bait required" end
-            if #found < 30 then found[#found+1]=objective end
-        end
-        walk(player:FindFirstChildOfClass("PlayerGui"), 2200, inspect)
-        D.quests = found
-        D.questStatus = #found == 0 and "No visible quest objectives" or (#found .. " quest text entries detected")
-    end
     local function surfaceZones()
         local zones = {}
         walk(at(world,"zones","fishing"), 1800, function(node)
@@ -1809,7 +1761,7 @@ local function createDirector(ctx)
     function D.scan()
         if scanBusy or D.halted then return end
         scanBusy=true
-        D.status="Scanning live quest and equipment data"
+        D.status="Scanning fish and equipment data"
         task.spawn(function()
             local ok, err=pcall(function()
                 playerData()
@@ -1820,7 +1772,7 @@ local function createDirector(ctx)
                     if snapshotUsed then fishData=ctx.fallbackFish end
                     loaded=next(fishData)~=nil
                 end
-                refreshCatalogue(); readQuests()
+                refreshCatalogue()
                 if not D.halted then
                     local missing={}
                     if next(fishData)==nil then missing[#missing+1]="fish" end
@@ -1882,7 +1834,7 @@ local function createDirector(ctx)
             D.status="Arrived at "..p.zone.name
             local camera=world.CurrentCamera
             if camera then camera.CFrame=CFrame.lookAt(camera.CFrame.Position,p.point) end
-            if D.modes.autoBest or D.modes.autoQuest then ctx.fish(true) end
+            if D.modes.autoBest then ctx.fish(true) end
             return true
         end
         if (p.seat.Position-p.last).Magnitude>8 then p.last=p.seat.Position;p.progressAt=os.clock() end
@@ -1906,56 +1858,10 @@ local function createDirector(ctx)
         D.status=string.format("Sailing to %s · %d studs",p.zone.name,math.floor(distance))
         return true
     end
-    local acceptedReplies={
-        ["sureicandothat"]=true,["whatis thequestion"]=true,["whatisthequestion"]=true,
-        ["prettyoften"]=true,["itwasgreat"]=true,["yeahthereitis"]=true,
-    }
-    local lastDialogue=-100
-    local function questDialogue()
-        local root=ctx.root()
-        if not root or os.clock()-lastDialogue<3 then return false end
-        local npcs=at(world,"world","npcs")
-        local nearby=nil
-        local known={angler=true,phineas=true,orc=true,agaric=true,wilson=true}
-        if npcs then
-            for _, npc in ipairs(npcs:GetChildren()) do
-                if known[normal(npc.Name)] then
-                    local part=npc:FindFirstChild("HumanoidRootPart") or npc:FindFirstChildWhichIsA("BasePart",true)
-                    if part and (part.Position-root.Position).Magnitude<12 then nearby=npc;break end
-                end
-            end
-        end
-        if not nearby then return false end
-        local activated=false
-        walk(player:FindFirstChildOfClass("PlayerGui"),1600,function(node)
-            if not D.modes.autoQuest or activated or not node:IsA("TextButton") or not ctx.shown(node) then return end
-            local ancestor=node.Parent
-            local dialogue=false
-            for _=1,6 do
-                if not ancestor then break end
-                if normal(ancestor.Name):find("dialog",1,true) then dialogue=true end
-                ancestor=ancestor.Parent
-            end
-            if not dialogue or not acceptedReplies[normal(node.Text)] then return end
-            if type(firesignal)=="function" then
-                firesignal(node.Activated);activated=true;lastDialogue=os.clock()
-                D.questStatus="Selected documented quest reply near "..nearby.Name.."; waiting for objective"
-            end
-        end)
-        if activated then return true end
-        local prompt=nearby:FindFirstChild("dialogprompt",true)
-        if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled and type(fireproximityprompt)=="function" then
-            fireproximityprompt(prompt);lastDialogue=os.clock()
-            D.questStatus="Opened "..nearby.Name.." dialogue"
-            return true
-        end
-        return false
-    end
     function D.toggle(name,on)
         if D.modes[name]==nil or D.halted then return end
         D.modes[name]=on==true
         if name=="autoSail" and not on then D.release() end
-        if name=="autoQuest" and not on then D.questStatus="Quest mode off" end
         D.status="Mode updated"
         if not loaded and on then D.scan() end
     end
@@ -1969,9 +1875,8 @@ local function createDirector(ctx)
         end
         if pilotTick() then return end
         if scanBusy then return end
-        if (D.modes.autoQuest or D.modes.autoBest or D.modes.autoBuy) and os.clock()-D.lastScan>15 then D.scan();return end
+        if (D.modes.autoBest or D.modes.autoBuy) and os.clock()-D.lastScan>15 then D.scan();return end
         if not loaded then
-            if D.modes.autoQuest and not ctx.busy() then questDialogue() end
             return
         end
         if D.modes.autoBuy and not D.pending and os.clock()-D.lastBuy>30 then
@@ -1984,30 +1889,6 @@ local function createDirector(ctx)
             D.lastBuy=os.clock()
         end
         if ctx.busy() then return end
-        if D.modes.autoQuest then
-            for _, quest in ipairs(D.quests) do
-                if quest.status=="catch" and quest.fish then
-                    if fishInInventory(quest.fish) then
-                        D.questStatus="Holding "..quest.fish.."; return to quest NPC for turn-in"
-                        local h=ctx.humanoid();local tool=fishInInventory(quest.fish)
-                        if h and tool then ctx.fish(false);h:EquipTool(tool);questDialogue() end
-                        return
-                    end
-                    local zone=selectZone(quest.fish)
-                    if zone then
-                        D.target=zone;D.targetFish=quest.fish
-                        D.questStatus="Catch "..quest.fish.." at "..zone.name
-                        local root=ctx.root()
-                        if root and (root.Position-zone.position).Magnitude<100 then ctx.fish(true)
-                        elseif D.modes.autoSail then beginTrip(zone)
-                        else D.status="Enable Auto Sail to reach quest fishing zone" end
-                    else D.questStatus="No reachable surface habitat mapped for "..quest.fish end
-                    return
-                end
-            end
-            if questDialogue() then return end
-            if #D.quests>0 then D.questStatus="Detected quest needs an unsupported objective or NPC interaction" end
-        end
         if D.modes.autoBest then
             local zone=selectZone()
             if not zone then D.status="No live surface fishing zones could be ranked";return end
@@ -2019,9 +1900,250 @@ local function createDirector(ctx)
             else D.status="Best mapped zone: "..zone.name.." · enable Auto Sail" end
         end
     end
+    function D.navigate(waypoint)
+        if D.halted or not waypoint or not waypoint.position then return false end
+        D.modes.autoSail=true
+        return beginTrip({name=waypoint.name,position=waypoint.position})
+    end
     D.balance=balance
     D.testing={number=number,normal=normal,chooseRod=chooseRod,rodScore=rodScore,habitatMatches=habitatMatches}
     return D
+end
+
+local function createExplorer(ctx)
+    local E={esp=false,connections={},markers={},pins={},waypoint=nil,lastEvent="No sightings detected",status="Map ready"}
+    local mapGui, panel, canvas, hud, pointer, playerPin, eventLabel
+    local markerPart, scanQueue, scanIndex, scanBusy=nil,{},1,false
+    local extent=8000
+    local islands={
+        {"Moosewood",350,135,250},{"Roslit Bay",-1450,135,750},
+        {"Sunstone Island",-913,138,-1133},{"Terrapin Island",-193,135,1951},
+        {"Snowcap Island",2608,135,2436},{"Mushgrove Swamp",2434,132,-692},
+        {"Forsaken Shores",-2491,133,1561},{"Ancient Isle",6056,195,276},
+        {"Statue of Sovereignty",21,159,-1039},{"Northern Expedition",-1701,188,3945},
+    }
+    local records={}
+    local function normalize(value) return tostring(value or ""):lower():gsub("[^%w]","") end
+    local function addRecord(name,position,kind,instance)
+        if not position then return end
+        local key=kind..":"..name
+        records[key]={name=name,position=position,kind=kind,instance=instance}
+    end
+    for _,entry in ipairs(islands) do addRecord(entry[1],Vector3.new(entry[2],entry[3],entry[4]),"Island") end
+    local function object(class,parent,properties)
+        local instance=Instance.new(class)
+        for key,value in pairs(properties) do instance[key]=value end
+        instance.Parent=parent
+        return instance
+    end
+    local function connect(signal,callback)
+        E.connections[#E.connections+1]=signal:Connect(callback)
+    end
+    local function label(parent,text,position,size)
+        return object("TextLabel",parent,{Text=text,Position=position,Size=size,
+            BackgroundTransparency=1,TextColor3=Color3.fromRGB(235,244,245),
+            TextSize=12,Font=Enum.Font.Gotham,TextWrapped=true})
+    end
+    local function button(parent,text,position,size,callback)
+        local b=object("TextButton",parent,{Text=text,Position=position,Size=size,
+            BackgroundColor3=Color3.fromRGB(38,57,65),BorderSizePixel=0,
+            TextColor3=Color3.fromRGB(235,244,245),Font=Enum.Font.Gotham,TextSize=12})
+        connect(b.Activated,callback)
+        return b
+    end
+    function E.clearWaypoint()
+        E.waypoint=nil
+        if markerPart then markerPart:Destroy();markerPart=nil end
+    end
+    function E.mark(record)
+        if not record then return end
+        E.clearWaypoint()
+        E.waypoint={name=record.name,position=record.position,kind=record.kind}
+        markerPart=object("Part",ctx.workspace,{Name="FischNavigationMarker",Size=Vector3.new(1,1,1),
+            Anchored=true,CanCollide=false,CanTouch=false,CanQuery=false,Transparency=1,Position=record.position})
+        local billboard=object("BillboardGui",markerPart,{Size=UDim2.fromOffset(200,45),AlwaysOnTop=true,
+            Adornee=markerPart,StudsOffset=Vector3.new(0,12,0)})
+        label(billboard,"◆ "..record.name,UDim2.fromScale(0,0),UDim2.fromScale(1,1))
+        E.status="Marked "..record.name
+    end
+    local function resolveSighting(species,area)
+        local wantedSpecies,wantedArea=normalize(species),normalize(area)
+        local found
+        for _,record in pairs(records) do
+            if normalize(record.name)==wantedSpecies then return record end
+            if normalize(record.name)==wantedArea then found=record end
+        end
+        return found
+    end
+    local seenAnnouncements={}
+    function E.readAnnouncement(text)
+        text=tostring(text):gsub("<[^>]+>","")
+        local species,area=text:match("[Aa]n?%s+(.+)%s+has been spotted in%s+(.+)")
+        if not species then return end
+        area=area:gsub("!.*$",""):gsub("%s+$","")
+        local key=species..":"..area
+        E.lastEvent=species.." · "..area
+        E.sighting={species=species,area=area,at=os.clock()}
+        if not seenAnnouncements[key] then
+            seenAnnouncements[key]=true
+            E.status="Sighting detected · Track latest to set a marker"
+        end
+    end
+    function E.trackSighting()
+        if not E.sighting then E.status="Waiting for a spotted-fish announcement";return end
+        local record=resolveSighting(E.sighting.species,E.sighting.area)
+        if record then E.mark(record)
+        else E.status="Sighting area is not loaded · "..E.sighting.area end
+    end
+    local function consider(node)
+        if node:IsA("TextLabel") or node:IsA("TextButton") then
+            if ctx.shown(node) and not node:IsDescendantOf(mapGui) then E.readAnnouncement(node.Text) end
+            return
+        end
+        if not node:IsA("Model") and not node:IsA("BasePart") then return end
+        if ctx.player.Character and node:IsDescendantOf(ctx.player.Character) then return end
+        local name=normalize(node.Name)
+        local kind
+        if name:find("rod",1,true) and not name:find("bobber",1,true) then kind="Rod" end
+        for _,word in ipairs({"relic","baitcrate","treasurechest","fishradar","divinggear"}) do
+            if name:find(word,1,true) then kind="Item" end
+        end
+        for _,entry in ipairs(islands) do if name==normalize(entry[1]) then kind="Island" end end
+        if node:IsA("Model") and node.Parent and
+            (normalize(node.Parent.Name)=="islands" or normalize(node.Parent.Name)=="map") then kind="Island" end
+        if E.sighting and (name==normalize(E.sighting.species) or name==normalize(E.sighting.area)) then kind="Sighting" end
+        if not kind then return end
+        local part=node:IsA("BasePart") and node or node.PrimaryPart or node:FindFirstChildWhichIsA("BasePart",true)
+        if part then addRecord(node.Name,part.Position,kind,part) end
+    end
+    function E.startScan()
+        if scanBusy then return end
+        for key,record in pairs(records) do if record.instance and not record.instance.Parent then records[key]=nil end end
+        scanQueue={ctx.workspace,ctx.player:FindFirstChildOfClass("PlayerGui")}
+        scanIndex=1;scanBusy=true
+    end
+    local function scanStep()
+        if not scanBusy then return end
+        local stop=math.min(scanIndex+80,6000)
+        while scanIndex<=#scanQueue and scanIndex<=stop do
+            local node=scanQueue[scanIndex];scanIndex=scanIndex+1
+            if node and node~=mapGui and node~=ctx.gui() then
+                consider(node)
+                for _,child in ipairs(node:GetChildren()) do
+                    if #scanQueue>=6000 then break end
+                    scanQueue[#scanQueue+1]=child
+                end
+            end
+        end
+        if scanIndex>#scanQueue or scanIndex>6000 then scanBusy=false end
+    end
+    local function pinPosition(position)
+        return UDim2.fromScale(0.5+position.X/(extent*2),0.5+position.Z/(extent*2))
+    end
+    local function refreshPins()
+        local count=0
+        for key,record in pairs(records) do
+            if count>=100 then break end
+            count=count+1
+            local pin=E.pins[key]
+            if not pin then
+                pin=button(canvas,"",UDim2.fromScale(0,0),UDim2.fromOffset(72,26),function() E.mark(records[key]) end)
+                pin.AnchorPoint=Vector2.new(0.5,0.5)
+                pin.TextSize=10
+                E.pins[key]=pin
+            end
+            pin.Text=(record.kind=="Island" and "● " or "◆ ")..record.name
+            pin.Position=pinPosition(record.position)
+            pin.Visible=math.abs(record.position.X)<=extent and math.abs(record.position.Z)<=extent
+        end
+        for key,pin in pairs(E.pins) do if not records[key] then pin:Destroy();E.pins[key]=nil end end
+    end
+    function E.mount()
+        if mapGui then return end
+        local parent=ctx.gui() and ctx.gui().Parent
+        if not parent then return end
+        mapGui=object("ScreenGui",parent,{Name="FischExplorer",ResetOnSpawn=false,DisplayOrder=10000,IgnoreGuiInset=false})
+        panel=object("Frame",mapGui,{Size=UDim2.fromOffset(340,380),AnchorPoint=Vector2.new(1,1),
+            Position=UDim2.new(1,-12,1,-12),BackgroundColor3=Color3.fromRGB(19,31,43),BorderSizePixel=0})
+        label(panel,"ISLANDS & FINDS · M to hide",UDim2.fromOffset(8,0),UDim2.fromOffset(280,28))
+        button(panel,"−",UDim2.fromOffset(302,2),UDim2.fromOffset(32,24),function() panel.Visible=false end)
+        canvas=object("TextButton",panel,{Text="",AutoButtonColor=false,Size=UDim2.fromOffset(324,248),
+            Position=UDim2.fromOffset(8,30),BackgroundColor3=Color3.fromRGB(12,42,62),BorderSizePixel=0,ClipsDescendants=true})
+        label(canvas,"N",UDim2.fromOffset(150,2),UDim2.fromOffset(24,18))
+        button(canvas,"+",UDim2.fromOffset(4,4),UDim2.fromOffset(22,22),function() extent=math.max(1000,extent/2);refreshPins() end)
+        button(canvas,"−",UDim2.fromOffset(30,4),UDim2.fromOffset(22,22),function() extent=math.min(64000,extent*2);refreshPins() end)
+        connect(canvas.InputBegan,function(input)
+            if input.UserInputType~=Enum.UserInputType.MouseButton1 and input.UserInputType~=Enum.UserInputType.Touch then return end
+            local x=(input.Position.X-canvas.AbsolutePosition.X)/canvas.AbsoluteSize.X
+            local z=(input.Position.Y-canvas.AbsolutePosition.Y)/canvas.AbsoluteSize.Y
+            E.mark({name="Custom waypoint",position=Vector3.new((x-0.5)*extent*2,130,(z-0.5)*extent*2),kind="Waypoint"})
+        end)
+        playerPin=label(canvas,"▲ YOU",UDim2.fromScale(0.5,0.5),UDim2.fromOffset(45,18))
+        playerPin.AnchorPoint=Vector2.new(0.5,0.5);playerPin.ZIndex=5
+        button(panel,"Track latest",UDim2.fromOffset(8,282),UDim2.fromOffset(103,26),E.trackSighting)
+        button(panel,"Sail to mark",UDim2.fromOffset(118,282),UDim2.fromOffset(103,26),function()
+            if E.waypoint then ctx.navigate(E.waypoint) else E.status="Click the map to place a waypoint" end
+        end)
+        button(panel,"Clear mark",UDim2.fromOffset(228,282),UDim2.fromOffset(103,26),E.clearWaypoint)
+        eventLabel=label(panel,"",UDim2.fromOffset(8,312),UDim2.fromOffset(324,62))
+        hud=label(mapGui,"",UDim2.new(0.5,-230,0,55),UDim2.fromOffset(460,40))
+        hud.TextSize=15
+        pointer=label(mapGui,"◆",UDim2.fromOffset(0,0),UDim2.fromOffset(120,40))
+        pointer.AnchorPoint=Vector2.new(0.5,0.5);pointer.TextColor3=Color3.fromRGB(100,245,205)
+        connect(ctx.inputService.InputBegan,function(input,processed)
+            if not processed and input.KeyCode==Enum.KeyCode.M and not ctx.inputService:GetFocusedTextBox() then panel.Visible=not panel.Visible end
+        end)
+        refreshPins();E.startScan()
+    end
+    local lastRefresh,lastScan=0,-100
+    function E.tick()
+        E.mount()
+        scanStep()
+        if os.clock()-lastScan>8 then E.startScan();lastScan=os.clock() end
+        if not mapGui or os.clock()-lastRefresh<0.3 then return end
+        lastRefresh=os.clock()
+        refreshPins()
+        eventLabel.Text=E.lastEvent.."\n"..E.status
+        local root=ctx.root()
+        if root then playerPin.Position=pinPosition(root.Position) end
+        hud.Visible=E.waypoint~=nil;pointer.Visible=false
+        if E.waypoint and root then
+            hud.Text=E.waypoint.name.." · "..math.floor((root.Position-E.waypoint.position).Magnitude).." studs"
+            local camera=ctx.workspace.CurrentCamera
+            if camera then
+                local screen=camera:WorldToViewportPoint(E.waypoint.position)
+                local viewport=camera.ViewportSize
+                local x,y=screen.X,screen.Y
+                if screen.Z<0 then x=viewport.X-x;y=viewport.Y-y end
+                pointer.Position=UDim2.fromOffset(math.clamp(x,65,viewport.X-65),math.clamp(y,110,viewport.Y-65))
+                pointer.Text=screen.Z<0 and "↶ Turn around" or "◆ Waypoint"
+                pointer.Visible=true
+            end
+        end
+        local total=0
+        for key,record in pairs(records) do
+            local existing=E.markers[key]
+            local show=E.esp and record.kind~="Island" and record.instance and record.instance.Parent
+                and root and (root.Position-record.position).Magnitude<6000 and total<60
+            if show then
+                total=total+1
+                if not existing then
+                    existing=object("BillboardGui",mapGui,{Adornee=record.instance,Size=UDim2.fromOffset(160,35),AlwaysOnTop=true,MaxDistance=6000})
+                    label(existing,record.kind.." · "..record.name,UDim2.fromScale(0,0),UDim2.fromScale(1,1))
+                    E.markers[key]=existing
+                end
+            elseif existing then existing:Destroy();E.markers[key]=nil end
+        end
+        for key,marker in pairs(E.markers) do
+            if not records[key] then marker:Destroy();E.markers[key]=nil end
+        end
+    end
+    function E.destroy()
+        E.clearWaypoint()
+        for _,connection in ipairs(E.connections) do connection:Disconnect() end
+        if mapGui then mapGui:Destroy();mapGui=nil end
+    end
+    return E
 end
 
 local director = createDirector({
@@ -2031,11 +2153,14 @@ local director = createDirector({
     busy=function() return state.stage=="casting" or state.stage=="waiting" or state.stage=="minigame" end,
     fish=function(on) if state.armed~=on then setArmed(on) end end,
 })
+local explorer=createExplorer({player=localPlayer,workspace=Workspace,root=rootPart,shown=isShown,
+    gui=function() return state.gui end,inputService=UserInputService,
+    navigate=function(waypoint) return director.navigate(waypoint) end})
 for _, row in ipairs({
-    {"autoQuest","Auto Quest","Q","Detect visible quests; supported steps"},
     {"autoBest","Best Fish","B","Rank loaded surface fishing zones"},
     {"autoSail","Auto Sail","N","Board and pilot your spawned boat"},
     {"autoBuy","Auto Rod Upgrade","U","Buy affordable live stat upgrades"},
+    {"findsEsp","Rod & Item ESP","T","Highlight nearby rods and useful items"},
 }) do ROWS[#ROWS+1]=row; CFG[row[1]]=false end
 local function minimize()
 	local ui = state.ui
@@ -2106,7 +2231,7 @@ refreshUi = function()
     for name, on in pairs(director.modes) do CFG[name]=on end
     refreshRows(ui)
     if ui.directorStatus then
-        setText(ui.directorStatus, director.status .. "\n" .. director.questStatus)
+        setText(ui.directorStatus, director.status)
         setText(ui.shopStatus, director.shopStatus)
         ui.updateShop()
     end
@@ -2191,6 +2316,8 @@ function setOption(key, value)
 		CFG.bobberEsp = value
 		state.bobberAt = 0
 		if value then updateEsp() else clearEsp() end
+	elseif key == "findsEsp" then
+		explorer.esp=value;CFG[key]=value
 	elseif director.modes[key] ~= nil then
 		director.toggle(key, value)
 		CFG[key] = director.modes[key]
@@ -2336,7 +2463,7 @@ local function buildGui()
 	end
 	toggles("AUTOMATION", 1, 3)
 	toggles("VISUALS & MOVEMENT", 4, 2)
-    toggles("QUESTS & PROGRESSION · BETA", 6, 4)
+    toggles("RODS, FISH & EXPLORATION", 6, 4)
     ui.directorStatus=label(body, "", GAP+2, y+5, inner-4, 56, 12, C.muted)
     ui.directorStatus.TextWrapped=true
     ui.directorStatus.TextYAlignment=Enum.TextYAlignment.Top
@@ -2348,7 +2475,7 @@ local function buildGui()
         track(obj.Activated:Connect(function() dispatch(callback) end))
         return obj
     end
-    directButton("ScanQuests","Scan quests & data",GAP,inner/2-5,function() director.scan() end)
+    directButton("ScanData","Scan fish & equipment",GAP,inner/2-5,function() director.scan();explorer.startScan() end)
     directButton("StopDirector","Stop All [V]",GAP+inner/2+5,inner/2-5,function() director.stop() end)
     y=y+40
     heading("PORTABLE SHOP")
@@ -2566,6 +2693,7 @@ end
 -- ======================================================================
 unload = function()
 	if not state.alive then return end
+	explorer.destroy()
 	director.destroy()
 	state.alive = false
 	state.armed = false
@@ -2601,6 +2729,13 @@ track(UserInputService.InputBegan:Connect(function(input, processed)
 	if action then dispatch(action) end
 end))
 
+task.spawn(function()
+    while state.alive do
+        local ok,err=pcall(explorer.tick)
+        if not ok then explorer.status="Map update failed: "..tostring(err);log(explorer.status) end
+        task.wait(0.1)
+    end
+end)
 local directorThread=task.spawn(function()
     while state.alive do
         local ok,err=pcall(director.tick)
@@ -2639,6 +2774,7 @@ refreshUi()
 
 local api = {
 	director = director,
+	explorer = explorer,
 	CFG = CFG,
 	PATTERNS = PATTERNS,
 	state = state,

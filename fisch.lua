@@ -11,7 +11,7 @@
 --
 -- Defaults: everything OFF at boot except Equip rod and Auto shake.
 
-local VERSION = "3.4 beta"
+local VERSION = "3.4.1 beta"
 local UNIVERSE_ID = 5750914919
 local PLACE_IDS = { [16732694052] = true }
 
@@ -1920,6 +1920,7 @@ local function createExplorer(ctx)
     local geometry={}
     local geometryCount=0
     local extent=2000
+    local restoreButton, gesture, resizeGesture
     local terrainTiles={}
     local terrainIndex=0
     local terrainParameters
@@ -2138,6 +2139,19 @@ local function createExplorer(ctx)
     local function pinPosition(position)
         return UDim2.fromScale(0.5+(position.X-centerX)/(extent*2),0.5+(position.Z-centerZ)/(extent*2*(266/318)))
     end
+    function E.setVisible(visible)
+        if panel then panel.Visible=visible end
+        if restoreButton then restoreButton.Visible=not visible end
+        gesture=nil;resizeGesture=nil
+    end
+    function E.zoom(factor,x,y)
+        x,y=x or 0.5,y or 0.5
+        local previous=extent
+        extent=math.max(250,math.min(64000,extent*factor))
+        centerX=centerX+(x-0.5)*(previous-extent)*2
+        centerZ=centerZ+(y-0.5)*(previous-extent)*2*(266/318)
+        updateCamera()
+    end
     local function refreshPins()
         local count=0
         local sorted={}
@@ -2185,16 +2199,24 @@ local function createExplorer(ctx)
         local parent=ctx.gui() and ctx.gui().Parent
         if not parent then return end
         mapGui=object("ScreenGui",parent,{Name="FischExplorer",ResetOnSpawn=false,DisplayOrder=10000,IgnoreGuiInset=false})
-        panel=object("Frame",mapGui,{Size=UDim2.fromOffset(520,458),AnchorPoint=Vector2.new(1,1),
-            Position=UDim2.new(1,-12,1,-12),BackgroundColor3=Color3.fromRGB(19,31,43),BorderSizePixel=0})
+        panel=object("Frame",mapGui,{Size=UDim2.fromOffset(520,458),AnchorPoint=Vector2.new(0,0),
+            Position=UDim2.fromOffset(12,12),BackgroundColor3=Color3.fromRGB(19,31,43),BorderSizePixel=0})
+        panel.Name="AtlasPanel"
         object("UICorner",panel,{CornerRadius=UDim.new(0,14)})
         mapScale=object("UIScale",panel,{Scale=uiScale})
         local function resize()
             local camera=ctx.workspace.CurrentCamera
-            if camera then mapScale.Scale=math.min(uiScale,(camera.ViewportSize.X-24)/520,(camera.ViewportSize.Y-24)/458) end
+            if camera then
+                mapScale.Scale=math.min(uiScale,(camera.ViewportSize.X-24)/520,(camera.ViewportSize.Y-24)/458)
+                panel.Position=UDim2.fromOffset(math.max(12,math.min(panel.Position.X.Offset,camera.ViewportSize.X-520*mapScale.Scale-12)),math.max(12,math.min(panel.Position.Y.Offset,camera.ViewportSize.Y-458*mapScale.Scale-12)))
+            end
         end
         E.resize=function(value) uiScale=math.max(0.55,math.min(1.3,value));resize() end
         resize()
+        local initialCamera=ctx.workspace.CurrentCamera
+        if initialCamera then panel.Position=UDim2.fromOffset(math.max(12,initialCamera.ViewportSize.X-520*mapScale.Scale-12),math.max(12,initialCamera.ViewportSize.Y-458*mapScale.Scale-12)) end
+        restoreButton=button(mapGui,"Open map [M]",UDim2.new(1,-142,1,-48),UDim2.fromOffset(130,34),function() E.setVisible(true) end)
+        restoreButton.Name="OpenAtlas";restoreButton.Visible=false
         local title=label(panel,"FISCH ATLAS",UDim2.fromOffset(16,6),UDim2.fromOffset(200,32))
         title.TextSize=18;title.Font=Enum.Font.GothamBold;title.TextXAlignment=Enum.TextXAlignment.Left
         label(panel,"M · hide map",UDim2.fromOffset(345,10),UDim2.fromOffset(110,24))
@@ -2202,7 +2224,7 @@ local function createExplorer(ctx)
         smaller.Name="MapSmaller"
         local larger=button(panel,"UI +",UDim2.fromOffset(287,10),UDim2.fromOffset(45,26),function() E.resize(uiScale+0.1) end)
         larger.Name="MapLarger"
-        button(panel,"−",UDim2.fromOffset(474,10),UDim2.fromOffset(30,26),function() panel.Visible=false end)
+        button(panel,"−",UDim2.fromOffset(474,10),UDim2.fromOffset(30,26),function() E.setVisible(false) end)
         canvas=object("TextButton",panel,{Text="",AutoButtonColor=false,Size=UDim2.fromOffset(318,266),
             Position=UDim2.fromOffset(14,48),BackgroundColor3=Color3.fromRGB(13,39,54),BorderSizePixel=0,ClipsDescendants=true})
         object("UICorner",canvas,{CornerRadius=UDim.new(0,10)})
@@ -2218,17 +2240,63 @@ local function createExplorer(ctx)
         locationList=object("ScrollingFrame",panel,{Size=UDim2.fromOffset(160,266),Position=UDim2.fromOffset(346,48),
             BackgroundTransparency=1,BorderSizePixel=0,ScrollBarThickness=3,CanvasSize=UDim2.fromOffset(0,0)})
         label(canvas,"N",UDim2.fromOffset(150,2),UDim2.fromOffset(24,18))
-        button(canvas,"+",UDim2.fromOffset(4,4),UDim2.fromOffset(22,22),function() extent=math.max(250,extent/2);updateCamera();refreshPins() end)
-        button(canvas,"−",UDim2.fromOffset(30,4),UDim2.fromOffset(22,22),function() extent=math.min(64000,extent*2);updateCamera();refreshPins() end)
+        button(canvas,"+",UDim2.fromOffset(4,4),UDim2.fromOffset(22,22),function() E.zoom(0.5);refreshPins() end)
+        button(canvas,"−",UDim2.fromOffset(30,4),UDim2.fromOffset(22,22),function() E.zoom(2);refreshPins() end)
         button(canvas,"Find me",UDim2.fromOffset(235,6),UDim2.fromOffset(76,24),function()
             local root=ctx.root();if root then centerX,centerZ=root.Position.X,root.Position.Z;updateCamera();refreshPins() end
         end)
         connect(canvas.InputBegan,function(input)
-            if input.UserInputType~=Enum.UserInputType.MouseButton1 and input.UserInputType~=Enum.UserInputType.Touch then return end
-            local x=(input.Position.X-canvas.AbsolutePosition.X)/canvas.AbsoluteSize.X
-            local z=(input.Position.Y-canvas.AbsolutePosition.Y)/canvas.AbsoluteSize.Y
-            E.mark({name="Custom waypoint",position=Vector3.new(centerX+(x-0.5)*extent*2,130,centerZ+(z-0.5)*extent*2*(266/318)),kind="Waypoint"})
+            if input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.MouseButton2 or input.UserInputType==Enum.UserInputType.MouseButton3 or input.UserInputType==Enum.UserInputType.Touch then
+                gesture={input=input,start=input.Position,x=centerX,z=centerZ,moved=false}
+            end
         end)
+        connect(canvas.InputChanged,function(input)
+            if input.UserInputType==Enum.UserInputType.MouseWheel then
+                local cursor=ctx.inputService:GetMouseLocation()
+                E.zoom(input.Position.Z>0 and 0.8 or 1.25,(cursor.X-canvas.AbsolutePosition.X)/canvas.AbsoluteSize.X,(cursor.Y-canvas.AbsolutePosition.Y)/canvas.AbsoluteSize.Y)
+                refreshPins()
+            end
+        end)
+        local grip=button(panel,"◢",UDim2.fromOffset(490,435),UDim2.fromOffset(27,21),function() end)
+        grip.Name="AtlasResizeGrip"
+        connect(grip.InputBegan,function(input)
+            if input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch then resizeGesture={input=input,start=input.Position,scale=mapScale.Scale};gesture=nil end
+        end)
+        connect(title.InputBegan,function(input)
+            if input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch then
+                gesture={input=input,start=input.Position,panel=true,x=panel.Position.X.Offset,y=panel.Position.Y.Offset}
+            end
+        end)
+        title.Active=true
+        connect(ctx.inputService.InputChanged,function(input)
+            if input.UserInputType~=Enum.UserInputType.MouseMovement and input.UserInputType~=Enum.UserInputType.Touch then return end
+            if resizeGesture then
+                local dx=input.Position.X-resizeGesture.start.X
+                local dy=input.Position.Y-resizeGesture.start.Y
+                E.resize(resizeGesture.scale+math.max(dx/520,dy/458))
+            elseif gesture then
+                local dx=input.Position.X-gesture.start.X
+                local dy=input.Position.Y-gesture.start.Y
+                if math.abs(dx)+math.abs(dy)>5 then gesture.moved=true end
+                if gesture.panel then panel.Position=UDim2.fromOffset(math.max(0,gesture.x+dx),math.max(0,gesture.y+dy))
+                elseif gesture.moved then
+                    centerX=gesture.x-dx/canvas.AbsoluteSize.X*extent*2
+                    centerZ=gesture.z-dy/canvas.AbsoluteSize.Y*extent*2*(266/318)
+                    updateCamera();refreshPins()
+                end
+            end
+        end)
+        connect(ctx.inputService.InputEnded,function(input)
+            if resizeGesture and (input==resizeGesture.input or input.UserInputType==resizeGesture.input.UserInputType) then resizeGesture=nil end
+            if not gesture or (input~=gesture.input and input.UserInputType~=gesture.input.UserInputType) then return end
+            if not gesture.panel and not gesture.moved and (input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch) then
+                local x=(input.Position.X-canvas.AbsolutePosition.X)/canvas.AbsoluteSize.X
+                local z=(input.Position.Y-canvas.AbsolutePosition.Y)/canvas.AbsoluteSize.Y
+                E.mark({name="Custom waypoint",position=Vector3.new(centerX+(x-0.5)*extent*2,130,centerZ+(z-0.5)*extent*2*(266/318)),kind="Waypoint"})
+            end
+            gesture=nil
+        end)
+        connect(ctx.inputService.WindowFocusReleased,function() gesture=nil;resizeGesture=nil end)
         playerPin=label(canvas,"▲ YOU",UDim2.fromScale(0.5,0.5),UDim2.fromOffset(45,18))
         playerPin.Name="PlayerLocation"
         playerPin.AnchorPoint=Vector2.new(0.5,0.5);playerPin.ZIndex=10
@@ -2249,7 +2317,7 @@ local function createExplorer(ctx)
         pointer=label(mapGui,"◆",UDim2.fromOffset(0,0),UDim2.fromOffset(120,40))
         pointer.AnchorPoint=Vector2.new(0.5,0.5);pointer.TextColor3=Color3.fromRGB(100,245,205)
         connect(ctx.inputService.InputBegan,function(input,processed)
-            if not processed and input.KeyCode==Enum.KeyCode.M and not ctx.inputService:GetFocusedTextBox() then panel.Visible=not panel.Visible end
+            if not processed and input.KeyCode==Enum.KeyCode.M and not ctx.inputService:GetFocusedTextBox() then E.setVisible(not panel.Visible) end
         end)
         refreshPins();E.startScan()
         local playerGui=ctx.player:FindFirstChildOfClass("PlayerGui")

@@ -11,7 +11,7 @@
 --
 -- Defaults: everything OFF at boot except Equip rod and Auto shake.
 
-local VERSION = "3.3 beta"
+local VERSION = "3.4 beta"
 local UNIVERSE_ID = 5750914919
 local PLACE_IDS = { [16732694052] = true }
 
@@ -1915,8 +1915,24 @@ local function createExplorer(ctx)
     local mapGui, panel, canvas, hud, pointer, playerPin, eventLabel, selectedLabel, locationList
     local listButtons={}
     local centerX,centerZ=0,0
+    local viewport,mapCamera,mapWorld,mapScale
+    local uiScale=0.78
+    local geometry={}
+    local geometryCount=0
+    local extent=2000
+    local terrainTiles={}
+    local terrainIndex=0
+    local terrainParameters
+    local function updateCamera()
+        if not mapCamera then return end
+        local height=extent*(266/318)
+        local distance=height/math.tan(math.rad(20))
+        mapCamera.CFrame=CFrame.lookAt(Vector3.new(centerX,130+distance,centerZ),Vector3.new(centerX,130,centerZ),Vector3.new(0,0,-1))
+        terrainIndex=0
+        for _,tile in ipairs(terrainTiles) do tile:Destroy() end
+        terrainTiles={}
+    end
     local markerPart, scanQueue, scanIndex, scanBusy=nil,{},1,false
-    local extent=8000
     local islands={
         {"Moosewood",350,135,250},{"Roslit Bay",-1450,135,750},
         {"Sunstone Island",-913,138,-1133},{"Terrapin Island",-193,135,1951},
@@ -1940,6 +1956,32 @@ local function createExplorer(ctx)
     end
     local function connect(signal,callback)
         E.connections[#E.connections+1]=signal:Connect(callback)
+    end
+    local function terrainStep()
+        local terrain=ctx.workspace:FindFirstChildOfClass("Terrain")
+        if not mapWorld or not terrain or terrainIndex>=1360 then return end
+        if not terrainParameters then
+            terrainParameters=RaycastParams.new()
+            terrainParameters.FilterType=Enum.RaycastFilterType.Include
+            terrainParameters.FilterDescendantsInstances={terrain}
+            terrainParameters.IgnoreWater=false
+        end
+        local width=extent*2/40
+        local depth=extent*2*(266/318)/34
+        for _=1,16 do
+            if terrainIndex>=1360 then break end
+            local column,row=terrainIndex%40,math.floor(terrainIndex/40)
+            terrainIndex=terrainIndex+1
+            local x=centerX-extent+(column+0.5)*width
+            local z=centerZ-extent*(266/318)+(row+0.5)*depth
+            local hit=ctx.workspace:Raycast(Vector3.new(x,2500,z),Vector3.new(0,-2800,0),terrainParameters)
+            if hit and hit.Material~=Enum.Material.Water then
+                local tile=object("Part",mapWorld,{Anchored=true,CanCollide=false,
+                    Size=Vector3.new(width,2,depth),Position=hit.Position,
+                    Color=terrain:GetMaterialColor(hit.Material),Material=Enum.Material.SmoothPlastic})
+                terrainTiles[#terrainTiles+1]=tile
+            end
+        end
     end
     local function label(parent,text,position,size)
         return object("TextLabel",parent,{Text=text,Position=position,Size=size,
@@ -2009,12 +2051,11 @@ local function createExplorer(ctx)
         if not species then return end
         area=area:gsub("!.*$",""):gsub("%s+$","")
         local key=species..":"..area
+        if seenAnnouncements[key] then return end
         E.lastEvent=species.." · "..area
         E.sighting={species=species,area=area,at=os.clock()}
-        if not seenAnnouncements[key] then
-            seenAnnouncements[key]=true
-            E.status="Sighting detected · Track latest to set a marker"
-        end
+        seenAnnouncements[key]=true
+        E.status="Sighting detected · Track latest to set a marker"
     end
     function E.trackSighting()
         if not E.sighting then E.status="Waiting for a spotted-fish announcement";return end
@@ -2022,13 +2063,39 @@ local function createExplorer(ctx)
         if record then E.mark(record)
         else E.status="Sighting area is not loaded · "..E.sighting.area end
     end
+    local watchedText=setmetatable({},{__mode="k"})
+    local watchedCount=0
     local function consider(node)
         if node:IsA("TextLabel") or node:IsA("TextButton") then
-            if ctx.shown(node) and not node:IsDescendantOf(mapGui) then E.readAnnouncement(node.Text) end
+            if not node:IsDescendantOf(mapGui) then
+                if ctx.shown(node) then E.readAnnouncement(node.Text) end
+                if not watchedText[node] and watchedCount<300 then
+                    watchedText[node]=true;watchedCount=watchedCount+1
+                    connect(node:GetPropertyChangedSignal("Text"),function()
+                        if ctx.shown(node) then E.readAnnouncement(node.Text) end
+                    end)
+                end
+            end
             return
         end
         if not node:IsA("Model") and not node:IsA("BasePart") then return end
         if ctx.player.Character and node:IsDescendantOf(ctx.player.Character) then return end
+        if mapWorld and node:IsA("BasePart") and node.Anchored and (node.Transparency or 0)<0.95
+            and node.CanCollide and node.Size.Magnitude>12 then
+            local old=geometry[node]
+            if old then old.CFrame=node.CFrame
+            elseif geometryCount<1600 then
+                local ok,copy=pcall(function() return node:Clone() end)
+                if ok and copy then
+                    for _,child in ipairs(copy:GetChildren()) do
+                        if not child:IsA("DataModelMesh") and not child:IsA("Decal") and not child:IsA("Texture") and not child:IsA("SurfaceAppearance") then child:Destroy() end
+                    end
+                    copy.Anchored=true;copy.CanCollide=false;copy.CanTouch=false;copy.CanQuery=false
+                    copy.Parent=mapWorld
+                    geometry[node]=copy;geometryCount=geometryCount+1
+                end
+            end
+        end
         local name=normalize(node.Name)
         local kind
         local displayName=tostring(node.Name):lower()
@@ -2046,6 +2113,9 @@ local function createExplorer(ctx)
     end
     function E.startScan()
         if scanBusy then return end
+        for original,copy in pairs(geometry) do
+            if not original.Parent then copy:Destroy();geometry[original]=nil;geometryCount=geometryCount-1 end
+        end
         for key,record in pairs(records) do if record.instance and not record.instance.Parent then records[key]=nil end end
         scanQueue={ctx.workspace,ctx.player:FindFirstChildOfClass("PlayerGui")}
         scanIndex=1;scanBusy=true
@@ -2066,7 +2136,7 @@ local function createExplorer(ctx)
         if scanIndex>#scanQueue or scanIndex>6000 then scanBusy=false end
     end
     local function pinPosition(position)
-        return UDim2.fromScale(0.5+(position.X-centerX)/(extent*2),0.5+(position.Z-centerZ)/(extent*2))
+        return UDim2.fromScale(0.5+(position.X-centerX)/(extent*2),0.5+(position.Z-centerZ)/(extent*2*(266/318)))
     end
     local function refreshPins()
         local count=0
@@ -2082,16 +2152,17 @@ local function createExplorer(ctx)
             count=count+1
             local pin=E.pins[key]
             if not pin then
-                pin=button(canvas,"",UDim2.fromScale(0,0),UDim2.fromOffset(12,12),function() E.mark(records[key]) end)
+                pin=button(canvas,"",UDim2.fromScale(0,0),UDim2.fromOffset(16,18),function() E.mark(records[key]) end)
                 pin.AnchorPoint=Vector2.new(0.5,0.5)
                 object("UICorner",pin,{CornerRadius=UDim.new(1,0)})
                 connect(pin.MouseEnter,function() if selectedLabel then selectedLabel.Text=record.name.." · "..record.kind end end)
                 E.pins[key]=pin
             end
-            pin.Text=""
-            pin.BackgroundColor3=record.kind=="Island" and Color3.fromRGB(118,179,211) or Color3.fromRGB(239,198,111)
+            pin.Text=record.kind=="Sighting" and "!" or "◆"
+            pin.BackgroundTransparency=1
+            pin.TextColor3=record.kind=="Island" and Color3.fromRGB(200,230,245) or Color3.fromRGB(255,196,90)
             pin.Position=pinPosition(record.position)
-            pin.Visible=math.abs(record.position.X-centerX)<extent and math.abs(record.position.Z-centerZ)<extent
+            pin.Visible=record.kind~="Item" and math.abs(record.position.X-centerX)<extent and math.abs(record.position.Z-centerZ)<extent*(266/318)
             if locationList then
                 local item=listButtons[key]
                 if not item then
@@ -2117,36 +2188,46 @@ local function createExplorer(ctx)
         panel=object("Frame",mapGui,{Size=UDim2.fromOffset(520,458),AnchorPoint=Vector2.new(1,1),
             Position=UDim2.new(1,-12,1,-12),BackgroundColor3=Color3.fromRGB(19,31,43),BorderSizePixel=0})
         object("UICorner",panel,{CornerRadius=UDim.new(0,14)})
-        local scale=object("UIScale",panel,{Scale=1})
+        mapScale=object("UIScale",panel,{Scale=uiScale})
         local function resize()
             local camera=ctx.workspace.CurrentCamera
-            if camera then scale.Scale=math.min(1,(camera.ViewportSize.X-24)/520,(camera.ViewportSize.Y-24)/458) end
+            if camera then mapScale.Scale=math.min(uiScale,(camera.ViewportSize.X-24)/520,(camera.ViewportSize.Y-24)/458) end
         end
+        E.resize=function(value) uiScale=math.max(0.55,math.min(1.3,value));resize() end
         resize()
         local title=label(panel,"FISCH ATLAS",UDim2.fromOffset(16,6),UDim2.fromOffset(200,32))
         title.TextSize=18;title.Font=Enum.Font.GothamBold;title.TextXAlignment=Enum.TextXAlignment.Left
         label(panel,"M · hide map",UDim2.fromOffset(345,10),UDim2.fromOffset(110,24))
+        local smaller=button(panel,"UI −",UDim2.fromOffset(235,10),UDim2.fromOffset(45,26),function() E.resize(uiScale-0.1) end)
+        smaller.Name="MapSmaller"
+        local larger=button(panel,"UI +",UDim2.fromOffset(287,10),UDim2.fromOffset(45,26),function() E.resize(uiScale+0.1) end)
+        larger.Name="MapLarger"
         button(panel,"−",UDim2.fromOffset(474,10),UDim2.fromOffset(30,26),function() panel.Visible=false end)
         canvas=object("TextButton",panel,{Text="",AutoButtonColor=false,Size=UDim2.fromOffset(318,266),
             Position=UDim2.fromOffset(14,48),BackgroundColor3=Color3.fromRGB(13,39,54),BorderSizePixel=0,ClipsDescendants=true})
         object("UICorner",canvas,{CornerRadius=UDim.new(0,10)})
-        for i=1,7 do
-            object("Frame",canvas,{Size=UDim2.new(0,1,1,0),Position=UDim2.fromScale(i/8,0),BorderSizePixel=0,BackgroundColor3=Color3.fromRGB(24,55,69)})
-            object("Frame",canvas,{Size=UDim2.new(1,0,0,1),Position=UDim2.fromScale(0,i/8),BorderSizePixel=0,BackgroundColor3=Color3.fromRGB(24,55,69)})
-        end
+        viewport=object("ViewportFrame",canvas,{Name="LiveWorldMap",Size=UDim2.fromScale(1,1),
+            BackgroundColor3=Color3.fromRGB(13,50,73),BorderSizePixel=0,
+            Ambient=Color3.fromRGB(190,200,210),LightColor=Color3.fromRGB(255,246,223),LightDirection=Vector3.new(-1,-3,-1)})
+        mapWorld=object("WorldModel",viewport,{Name="LoadedGeometry"})
+        mapCamera=object("Camera",viewport,{FieldOfView=40})
+        viewport.CurrentCamera=mapCamera
+        local initialRoot=ctx.root()
+        if initialRoot then centerX,centerZ=initialRoot.Position.X,initialRoot.Position.Z end
+        if CFrame and CFrame.lookAt then updateCamera() end
         locationList=object("ScrollingFrame",panel,{Size=UDim2.fromOffset(160,266),Position=UDim2.fromOffset(346,48),
             BackgroundTransparency=1,BorderSizePixel=0,ScrollBarThickness=3,CanvasSize=UDim2.fromOffset(0,0)})
         label(canvas,"N",UDim2.fromOffset(150,2),UDim2.fromOffset(24,18))
-        button(canvas,"+",UDim2.fromOffset(4,4),UDim2.fromOffset(22,22),function() extent=math.max(1000,extent/2);refreshPins() end)
-        button(canvas,"−",UDim2.fromOffset(30,4),UDim2.fromOffset(22,22),function() extent=math.min(64000,extent*2);refreshPins() end)
+        button(canvas,"+",UDim2.fromOffset(4,4),UDim2.fromOffset(22,22),function() extent=math.max(250,extent/2);updateCamera();refreshPins() end)
+        button(canvas,"−",UDim2.fromOffset(30,4),UDim2.fromOffset(22,22),function() extent=math.min(64000,extent*2);updateCamera();refreshPins() end)
         button(canvas,"Find me",UDim2.fromOffset(235,6),UDim2.fromOffset(76,24),function()
-            local root=ctx.root();if root then centerX,centerZ=root.Position.X,root.Position.Z;refreshPins() end
+            local root=ctx.root();if root then centerX,centerZ=root.Position.X,root.Position.Z;updateCamera();refreshPins() end
         end)
         connect(canvas.InputBegan,function(input)
             if input.UserInputType~=Enum.UserInputType.MouseButton1 and input.UserInputType~=Enum.UserInputType.Touch then return end
             local x=(input.Position.X-canvas.AbsolutePosition.X)/canvas.AbsoluteSize.X
             local z=(input.Position.Y-canvas.AbsolutePosition.Y)/canvas.AbsoluteSize.Y
-            E.mark({name="Custom waypoint",position=Vector3.new(centerX+(x-0.5)*extent*2,130,centerZ+(z-0.5)*extent*2),kind="Waypoint"})
+            E.mark({name="Custom waypoint",position=Vector3.new(centerX+(x-0.5)*extent*2,130,centerZ+(z-0.5)*extent*2*(266/318)),kind="Waypoint"})
         end)
         playerPin=label(canvas,"▲ YOU",UDim2.fromScale(0.5,0.5),UDim2.fromOffset(45,18))
         playerPin.Name="PlayerLocation"
@@ -2171,16 +2252,24 @@ local function createExplorer(ctx)
             if not processed and input.KeyCode==Enum.KeyCode.M and not ctx.inputService:GetFocusedTextBox() then panel.Visible=not panel.Visible end
         end)
         refreshPins();E.startScan()
+        local playerGui=ctx.player:FindFirstChildOfClass("PlayerGui")
+        if playerGui and playerGui.DescendantAdded then
+            connect(playerGui.DescendantAdded,function(node)
+                if node:IsA("TextLabel") or node:IsA("TextButton") then consider(node) end
+            end)
+        end
     end
     local lastRefresh,lastScan=0,-100
     function E.tick()
         E.mount()
         scanStep()
+        if panel and panel.Visible then terrainStep() end
         if os.clock()-lastScan>8 then E.startScan();lastScan=os.clock() end
         if not mapGui or os.clock()-lastRefresh<0.3 then return end
         lastRefresh=os.clock()
         refreshPins()
-        eventLabel.Text=E.lastEvent.."\n"..E.status
+        local age=E.sighting and (" · "..math.floor(os.clock()-E.sighting.at).."s ago") or ""
+        eventLabel.Text=E.lastEvent..age.."\n"..E.status.." · loaded world geometry"
         local root=ctx.root()
         if root then
             local position=pinPosition(root.Position)
@@ -2640,7 +2729,7 @@ local function buildGui()
 		vw, vh = size.X, size.Y
 		if vw <= 0 or vh <= 0 then return end
 		dragInput = nil
-		local factor = math.min(1, vw/WIDTH, vh/(HEADER+ROW))
+		local factor = math.min(0.85, vw/WIDTH, vh/(HEADER+ROW))
 		scale.Scale = factor
 		local visible = math.min(y, math.floor(vh/factor)-HEADER)
 		width, height = WIDTH*factor, (HEADER+visible)*factor

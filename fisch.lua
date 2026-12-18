@@ -1,4 +1,4 @@
--- fisch bench kit v2.0 -- one file, input-sim only
+-- fisch bench kit v2.1 -- one file, input-sim only
 -- Roblox Fisch: place 16732694052, universe 5750914919
 -- No game remotes are fired. Cast, shake, reel and menu drag go through
 -- simulated mouse/keyboard input, same lane a desktop macro uses.
@@ -9,7 +9,7 @@
 --
 -- Defaults: everything OFF at boot except Equip rod and Auto shake.
 
-local VERSION = "2.0"
+local VERSION = "2.1"
 local UNIVERSE_ID = 5750914919
 local PLACE_IDS = { [16732694052] = true }
 
@@ -25,10 +25,10 @@ do
 	if ok then VirtualInput = service end
 end
 
-local GuiService = nil
+local VirtualUser = nil
 do
-	local ok, service = pcall(function() return game:GetService("GuiService") end)
-	if ok then GuiService = service end
+	local ok, service = pcall(function() return game:GetService("VirtualUser") end)
+	if ok then VirtualUser = service end
 end
 
 local function isFisch()
@@ -85,8 +85,6 @@ local CFG = {
 	-- waiting / shake
 	biteTimeout = 35,
 	shakeInterval = 0.03,
-	useShakeKey = true,
-	shakeKey = "Return",
 
 	-- reel minigame
 	reelStartDelay = 0.10,
@@ -100,7 +98,7 @@ local CFG = {
 	-- ui / esp
 	uiRefresh = 0.3,
 	espEvery = 0.6,
-	maxScan = 2500,
+	maxScan = 600,
 }
 
 local PATTERNS = {
@@ -118,8 +116,9 @@ local state = {
 	fails = 0,
 	shakes = 0,
 	keyShakes = 0,
+	mouseShakes = 0,
+	signalShakes = 0,
 	shakeTick = 0,
-	shakeSelected = nil,
 	startedAt = os.clock(),
 	mouseDown = false,
 	mx = 0,
@@ -278,23 +277,6 @@ local function mouseClick(x, y, hold)
 	return true
 end
 
-local function sendKey(keyName, hold)
-	local key = Enum.KeyCode[keyName]
-	if not key then return false end
-	local ok = false
-	if VirtualInput then
-		ok = pcall(function() VirtualInput:SendKeyEvent(true, key, false, game) end)
-		if ok then
-			if hold and hold > 0 then task.wait(hold) end
-			pcall(function() VirtualInput:SendKeyEvent(false, key, false, game) end)
-		end
-	end
-	if not ok and type(keypress) == "function" then
-		ok = pcall(keypress, 0.03)
-	end
-	return ok
-end
-
 -- ======================================================================
 -- cast: hold mouse, watch the power bar under HumanoidRootPart.power.bar
 -- ======================================================================
@@ -358,76 +340,172 @@ local function castAndRelease()
 end
 
 -- ======================================================================
--- shake: PlayerGui.shakeui.safezone.button, click while waiting for a bite
+-- shake: PlayerGui.shakeui.safezone.<GuiButton> (name varies per rod skin)
+-- LureShakeController clones a custom ImageButton into safezone, binds
+-- ContextActionService Return, and moves the button after every accepted shake.
 -- ======================================================================
 local function isGuiButton(inst)
 	if not inst then return false end
 	return inst:IsA("ImageButton") or inst:IsA("TextButton")
 end
 
-local function findShakeButton()
+local function findShakeGui()
 	local pg = playerGui()
 	if not pg then return nil end
 	local gui = pg:FindFirstChild("shakeui") or pg:FindFirstChild("ShakeUI")
-	if not gui or not isShown(gui) then return nil end
-	local safe = gui:FindFirstChild("safezone") or gui
-	local btn = safe:FindFirstChild("button") or safe:FindFirstChild("Button")
-	if not btn then btn = gui:FindFirstChild("button", true) end
-	if btn and isGuiButton(btn) and isShown(btn) then return btn end
+	if not gui then
+		local kids = pg:GetChildren()
+		for i = 1, #kids do
+			local k = kids[i]
+			if k.Name:lower():find("shake", 1, true) and isShown(k) then
+				gui = k
+				break
+			end
+		end
+	end
+	if gui and isShown(gui) then return gui end
 	return nil
 end
 
-local function clearShakeSelection()
-	if state.shakeSelected and GuiService then
-		local target = state.shakeSelected
-		pcall(function()
-			if GuiService.SelectedObject == target then
-				GuiService.SelectedObject = nil
+local function findShakeButton(gui)
+	gui = gui or findShakeGui()
+	if not gui then return nil end
+	local safe = gui:FindFirstChild("safezone") or gui
+	local named = safe:FindFirstChild("button") or safe:FindFirstChild("Button")
+	if isGuiButton(named) and isShown(named) then return named end
+	local kids = safe:GetChildren()
+	local nested = nil
+	for i = 1, #kids do
+		local k = kids[i]
+		if isGuiButton(k) and isShown(k) then return k end
+		if not nested and k:IsA("GuiObject") then
+			local sub = k:GetChildren()
+			for j = 1, #sub do
+				if isGuiButton(sub[j]) and isShown(sub[j]) then nested = sub[j] break end
 			end
-		end)
+		end
 	end
-	state.shakeSelected = nil
+	if nested then return nested end
+	local deep = gui:FindFirstChild("button", true)
+	if isGuiButton(deep) and isShown(deep) then return deep end
+	return nil
 end
 
--- Select the shake ImageButton and send Return. Every other shake tick uses
--- this path; the ticks in between click the button center with injected mouse.
-local function shakeByKey(btn)
-	if not (GuiService and VirtualInput) then return false end
-	local ok = pcall(function() GuiService.SelectedObject = btn end)
-	if not ok then return false end
-	local selected = false
-	pcall(function() selected = (GuiService.SelectedObject == btn) end)
-	if not selected then return false end
-	state.shakeSelected = btn
-	if not sendKey(CFG.shakeKey, 0.012) then return false end
-	state.keyShakes = state.keyShakes + 1
-	return true
+local function buttonCenter(btn)
+	if not btn then return nil end
+	local okP, p = pcall(function() return btn.AbsolutePosition end)
+	local okS, s = pcall(function() return btn.AbsoluteSize end)
+	if okP and okS and p and s and s.X > 0 and s.Y > 0 then
+		return p.X + s.X * 0.5, p.Y + s.Y * 0.5
+	end
+	return nil
+end
+
+-- Return is globally bound to the shake action while shakeui is visible.
+-- Do not touch GuiService.SelectedObject: the controller clears it on purpose.
+local function tapReturn()
+	local sent = false
+	if VirtualInput then
+		local ok = pcall(function() VirtualInput:SendKeyEvent(true, Enum.KeyCode.Return, false, game) end)
+		if ok then
+			sent = true
+			pcall(function() VirtualInput:SendKeyEvent(false, Enum.KeyCode.Return, false, game) end)
+		end
+	end
+	if type(keypress) == "function" then
+		local ok = pcall(keypress, 0x0D)
+		if ok then
+			sent = true
+			if type(keyrelease) == "function" then pcall(keyrelease, 0x0D) end
+		end
+	end
+	return sent
+end
+
+local function executorMouseClick(cx, cy)
+	if type(mousemoveabs) ~= "function" then return false end
+	pcall(mousemoveabs, math.floor(cx + 0.5), math.floor(cy + 0.5))
+	if type(mouse1click) == "function" then
+		return pcall(mouse1click)
+	end
+	if type(mouse1press) == "function" and type(mouse1release) == "function" then
+		local ok = pcall(mouse1press)
+		pcall(mouse1release)
+		return ok
+	end
+	return false
+end
+
+local function fireActivated(btn)
+	if not btn then return false end
+	local fired = false
+	if type(firesignal) == "function" then
+		if pcall(firesignal, btn.Activated) then fired = true end
+	end
+	if not fired and type(getconnections) == "function" then
+		local ok, conns = pcall(getconnections, btn.Activated)
+		if ok and type(conns) == "table" then
+			for i = 1, #conns do
+				local c = conns[i]
+				local fn = type(c) == "table" and c.Function or nil
+				if type(fn) == "function" then
+					local called = pcall(fn)
+					if not called then called = pcall(function() c:Fire() end) end
+					if called then fired = true end
+				end
+			end
+		end
+	end
+	return fired
 end
 
 local function shakeOnce()
-	local btn = findShakeButton()
-	if not btn then
-		clearShakeSelection()
-		return false
-	end
+	local gui = findShakeGui()
+	if not gui then return false end
+	local btn = findShakeButton(gui)
 	state.shakeTick = state.shakeTick + 1
-	if CFG.useShakeKey and (state.shakeTick % 2 == 0) and shakeByKey(btn) then
-		state.shakes = state.shakes + 1
-		return true
+	local tick = state.shakeTick
+	local did = false
+
+	-- Primary: plain Return tap, every tick.
+	if tapReturn() then
+		state.keyShakes = state.keyShakes + 1
+		did = true
 	end
-	local p, s = btn.AbsolutePosition, btn.AbsoluteSize
-	if p and s and s.X > 0 and s.Y > 0 then
-		local ok = mouseClick(p.X + s.X * 0.5, p.Y + s.Y * 0.5, 0.018)
-		if ok then
-			state.shakes = state.shakes + 1
-			return true
+
+	local cx, cy = buttonCenter(btn)
+	if cx and cy then
+		-- Secondary: VIM mouse click at the button's current center.
+		if tick % 2 == 1 then
+			if mouseClick(cx, cy, 0.012) then
+				state.mouseShakes = state.mouseShakes + 1
+				did = true
+			end
+		elseif tick % 4 == 2 and VirtualUser then
+			local ok = pcall(function()
+				VirtualUser:Button1Down(Vector2.new(cx, cy))
+				VirtualUser:Button1Up(Vector2.new(cx, cy))
+			end)
+			if ok then
+				state.mouseShakes = state.mouseShakes + 1
+				did = true
+			end
+		elseif tick % 4 == 0 then
+			-- Tertiary: executor cursor click (moves the real cursor briefly).
+			if executorMouseClick(cx, cy) then
+				state.mouseShakes = state.mouseShakes + 1
+				did = true
+			end
 		end
 	end
-	if CFG.useShakeKey and shakeByKey(btn) then
-		state.shakes = state.shakes + 1
-		return true
+	-- Backup: invoke the local Activated handlers directly when the executor
+	-- exposes firesignal/getconnections.
+	if tick % 3 == 0 and fireActivated(btn) then
+		state.signalShakes = state.signalShakes + 1
+		did = true
 	end
-	return false
+	if did then state.shakes = state.shakes + 1 end
+	return did
 end
 
 -- ======================================================================
@@ -469,21 +547,17 @@ local function waitForReel(timeout)
 	local nextShake = 0
 	while state.alive and state.armed and os.clock() < deadline do
 		local reel = getReelGui()
-		if reel and getReelParts(reel) then
-			clearShakeSelection()
-			return reel
-		end
+		if reel and getReelParts(reel) then return reel end
 		local now = os.clock()
 		if CFG.autoShake and now >= nextShake then
 			if shakeOnce() then
 				nextShake = now + CFG.shakeInterval
 			else
-				nextShake = now + 0.12
+				nextShake = now + 0.05
 			end
 		end
 		task.wait(0.025)
 	end
-	clearShakeSelection()
 	return nil
 end
 
@@ -605,7 +679,6 @@ local function updateController(c, ctx, now, cx, cy)
 end
 
 local function playMinigame(reel)
-	clearShakeSelection()
 	local ctx = nil
 	local waitUntil = os.clock() + 0.8
 	repeat
@@ -684,26 +757,54 @@ local function applySpeed()
 	end
 end
 
+local function partOf(inst)
+	if not inst then return nil end
+	if inst:IsA("BasePart") then return inst end
+	local ok, part = pcall(function() return inst:FindFirstChildWhichIsA("BasePart", true) end)
+	if ok and part then return part end
+	return nil
+end
+
+-- The bobber hangs off the equipped rod tool. Check the tool first so ESP
+-- never needs to walk the whole Workspace while a rod is out.
+local function findInCharacter(c)
+	if not c then return nil end
+	local kids = c:GetChildren()
+	for i = 1, #kids do
+		local k = kids[i]
+		if k:IsA("Tool") then
+			local b = k:FindFirstChild("bobber") or k:FindFirstChild("Bobber")
+			if not b then
+				local tk = k:GetChildren()
+				for j = 1, #tk do
+					if matchesAny(tk[j].Name, PATTERNS.bobber) then b = tk[j] break end
+				end
+			end
+			local part = partOf(b)
+			if part then return part end
+		end
+	end
+	local desc = c:GetDescendants()
+	for i = 1, #desc do
+		local d = desc[i]
+		if matchesAny(d.Name, PATTERNS.bobber) then
+			local part = partOf(d)
+			if part then return part end
+		end
+	end
+	return nil
+end
+
 local function findBobber()
 	local origin = rootPart()
 	if not origin then return nil end
+	local found = findInCharacter(character())
+	if found then return found end
+	local objects = Workspace:FindFirstChild("Objects")
+	if not objects then return nil end
 	local best, bestDist = nil, 300
 	local visited = 0
-	local queue = {}
-	local c = character()
-	if c then
-		local desc = c:GetDescendants()
-		for i = 1, #desc do
-			local d = desc[i]
-			if d:IsA("BasePart") and matchesAny(d.Name, PATTERNS.bobber) then
-				local dist = (d.Position - origin.Position).Magnitude
-				if dist < bestDist then best, bestDist = d, dist end
-			end
-		end
-	end
-	if best then return best end
-	local objects = Workspace:FindFirstChild("Objects")
-	if objects then queue[#queue + 1] = objects end
+	local queue = { objects }
 	local head = 1
 	while head <= #queue and visited < CFG.maxScan do
 		local node = queue[head]
@@ -713,13 +814,14 @@ local function findBobber()
 			local child = children[i]
 			visited = visited + 1
 			if visited > CFG.maxScan then break end
-			if child:IsA("BasePart") then
-				if matchesAny(child.Name, PATTERNS.bobber) then
-					local dist = (child.Position - origin.Position).Magnitude
-					if dist < bestDist then best, bestDist = child, dist end
+			if child.ClassName == "Model" or child.ClassName == "Folder" then
+				if #queue < 512 then queue[#queue + 1] = child end
+			elseif matchesAny(child.Name, PATTERNS.bobber) then
+				local part = partOf(child)
+				if part then
+					local dist = (part.Position - origin.Position).Magnitude
+					if dist < bestDist then best, bestDist = part, dist end
 				end
-			elseif child.ClassName == "Model" or child.ClassName == "Folder" then
-				if #queue < 4000 then queue[#queue + 1] = child end
 			end
 		end
 	end
@@ -729,7 +831,7 @@ end
 local function currentBobber()
 	if state.bobber and state.bobber.Parent then return state.bobber end
 	if os.clock() < state.bobberAt then return state.bobber end
-	state.bobberAt = os.clock() + 0.75
+	state.bobberAt = os.clock() + 1.5
 	state.bobber = findBobber()
 	return state.bobber
 end
@@ -921,7 +1023,6 @@ function setArmed(on)
 						state.armed = false
 						CFG.autoFish = false
 						state.stage = "idle"
-						clearShakeSelection()
 						log("stopped after 5 errors: " .. state.lastError)
 						break
 					end
@@ -942,7 +1043,6 @@ function setArmed(on)
 		state.workerRun = state.workerRun + 1
 		state.stage = "idle"
 		mouseRelease()
-		clearShakeSelection()
 		notify("auto fish off")
 	end
 	refreshUi(true)
@@ -955,7 +1055,6 @@ function setOption(key, value)
 		return
 	elseif key == "autoShake" then
 		CFG.autoShake = value
-		if not value then clearShakeSelection() end
 	elseif key == "equipRod" then
 		CFG.equipRod = value
 		if value then equipRod() end
@@ -1194,6 +1293,29 @@ local function probe()
 		end
 		walk(pg, 0)
 	end
+	local sGui = findShakeGui()
+	if sGui then
+		log("shakeui visible: " .. tostring(sGui.Name) .. " [" .. tostring(sGui.ClassName) .. "]")
+		local safe = sGui:FindFirstChild("safezone")
+		if safe then
+			local ks = safe:GetChildren()
+			local names = {}
+			for i = 1, #ks do names[#names + 1] = ks[i].Name .. ":" .. ks[i].ClassName end
+			log("safezone: " .. (#names > 0 and table.concat(names, ", ") or "empty"))
+		else
+			log("safezone: MISSING")
+		end
+		local sBtn = findShakeButton(sGui)
+		if sBtn then
+			local bx, by = buttonCenter(sBtn)
+			log(string.format("shake button: %s [%s] center=%s,%s", tostring(sBtn.Name), tostring(sBtn.ClassName), tostring(bx), tostring(by)))
+		else
+			log("shake button: not found (Return key path still active)")
+		end
+	else
+		log("shakeui: not visible")
+	end
+	log(string.format("shake sends: ticks %d total %d key %d mouse %d signal %d", state.shakeTick, state.shakes, state.keyShakes, state.mouseShakes, state.signalShakes))
 	local hrp = rootPart()
 	if hrp then
 		local power = hrp:FindFirstChild("power")
@@ -1236,7 +1358,6 @@ local function unload()
 	state.workerRun = state.workerRun + 1
 	dragState.active = false
 	mouseRelease()
-	clearShakeSelection()
 	CFG.speed = false
 	applySpeed()
 	clearEsp()

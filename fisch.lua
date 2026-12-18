@@ -1,4 +1,4 @@
--- fisch bench kit v3.0 -- one file, input-sim + merchant sell buttons
+-- fisch bench kit v3.1 beta -- dashboard + quest/progression coordinator
 -- Roblox Fisch: place 16732694052, universe 5750914919
 -- Cast, shake and reel go through simulated input only. Shake taps Return
 -- plus local Activated handlers; it never moves the cursor or clicks the
@@ -11,7 +11,7 @@
 --
 -- Defaults: everything OFF at boot except Equip rod and Auto shake.
 
-local VERSION = "3.0"
+local VERSION = "3.1 beta"
 local UNIVERSE_ID = 5750914919
 local PLACE_IDS = { [16732694052] = true }
 
@@ -1052,6 +1052,527 @@ local ROWS = {
 	{"speed", "Speed Boost", "K", "Boost movement and jump"},
 }
 local refreshUi, setArmed, setOption, unload, probe, dragInput
+-- A single coordinator owns navigation, quest work and purchase requests.
+-- Public integration references and limits are documented in fisch_automation_notes.md.
+local function createDirector(ctx)
+    local D = {status = "Scan to load game data", questStatus = "Not scanned", shopStatus = "No purchase pending",
+        target = nil, targetFish = nil, quests = {}, catalogue = {}, reserve = 500,
+        modes = {autoQuest=false, autoBest=false, autoSail=false, autoBuy=false},
+        pending = nil, keys = {}, lastScan = -100, lastBuy = -100, halted = false, generation = 0}
+    local RS, player, world = ctx.storage, ctx.player, ctx.workspace
+    local fishData, rodData, itemData = {}, {}, {}
+    local loaded, scanBusy = false, false
+    local purchaseLocks = {}
+    local pilot, ownedRods, stats = nil, nil, nil
+    local function normal(value)
+        return string.lower(tostring(value or "")):gsub("[^%w]", "")
+    end
+    local function number(value)
+        if type(value) == "number" then
+            if value == value and value >= 0 and value < math.huge then return value end
+            return nil
+        end
+        if type(value) ~= "string" then return nil end
+        local compact = value:gsub(",", ""):gsub("%s", "")
+        local n, suffix = compact:match("^([%d%.]+)([kKmMbB]?)$")
+        n = tonumber(n)
+        if not n then return nil end
+        local multiplier = ({k=1000,m=1000000,b=1000000000})[string.lower(suffix)] or 1
+        return number(n * multiplier)
+    end
+    local function field(data, names)
+        if type(data) ~= "table" then return nil end
+        for _, name in ipairs(names) do if data[name] ~= nil then return data[name] end end
+        return nil
+    end
+    local function at(root, ...)
+        for _, name in ipairs({...}) do
+            root = root and root:FindFirstChild(name)
+        end
+        return root
+    end
+    local function value(root, name)
+        local node = root and root:FindFirstChild(name)
+        if node and node:IsA("ValueBase") then return node.Value end
+    end
+    local function walk(root, limit, callback)
+        if not root then return end
+        local queue, index, count = {root}, 1, 0
+        while index <= #queue and count < limit and ctx.alive() and not D.halted do
+            local node = queue[index]
+            index, count = index + 1, count + 1
+            callback(node)
+            if #queue < limit then
+                for _, child in ipairs(node:GetChildren()) do
+                    if #queue >= limit then break end
+                    queue[#queue + 1] = child
+                end
+            end
+            if count % 100 == 0 then task.wait() end
+        end
+    end
+    local function playerData()
+        local old = at(RS, "playerstats", player.Name)
+        local modern = at(world, "PlayerStats", player.Name, "T", player.Name)
+        local data = modern or old
+        stats = data and data:FindFirstChild("Stats")
+        ownedRods = data and data:FindFirstChild("Rods")
+        return data
+    end
+    local function balance()
+        playerData()
+        local coins = number(value(stats, "coins"))
+        if coins then return coins end
+        return number(value(player:FindFirstChild("leaderstats"), "C$"))
+    end
+    local function owned(name)
+        return ownedRods and ownedRods:FindFirstChild(name) ~= nil
+    end
+    local function rodScore(data)
+        local luck = number(field(data, {"Luck", "luck"}))
+        local speed = tonumber(field(data, {"LureSpeed", "Lure", "lureSpeed"}))
+        local control = tonumber(field(data, {"Control", "control"}))
+        local resilience = number(field(data, {"Resilience", "resilience"}))
+        if not luck or not speed or not control or not resilience then return nil end
+        -- This is a transparent stat heuristic, not measured C$/hour.
+        return luck * 0.35 + speed * 0.4 + control * 100 + resilience * 0.25
+    end
+    local function chooseRod(catalogue, ownedSet, cash, reserve, level)
+        if not number(cash) or not number(reserve) or not number(level) then return nil end
+        local current, best = -math.huge, nil
+        for _, item in ipairs(catalogue) do
+            if item.kind == "Rod" and ownedSet[item.name] and item.score then current = math.max(current, item.score) end
+        end
+        -- Unknown owned gear must not be replaced on an invented comparison.
+        if current == -math.huge then return nil end
+        for _, item in ipairs(catalogue) do
+            if item.kind == "Rod" and not ownedSet[item.name] and item.score and item.score > current
+                and item.price > 0 and item.price <= cash-reserve and item.level <= level and not item.locked
+                and (not best or item.score > best.score or (item.score == best.score and item.price < best.price)) then best = item end
+        end
+        return best
+    end
+    local function library(name)
+        local module = at(RS, "modules", "library", name)
+        if not module or not module:IsA("ModuleScript") then return {} end
+        local ok, result = pcall(require, module)
+        return ok and type(result) == "table" and result or {}
+    end
+    local function refreshCatalogue()
+        local rows = {}
+        for name, data in pairs(rodData) do
+            if #rows >= 500 then break end
+            if type(name) == "string" and type(data) == "table" then
+                local price = number(data.Price)
+                if price and not data.DEV and not data.Unpurchasable then
+                    rows[#rows+1] = {name=name, kind="Rod", price=price, score=rodScore(data),
+                        level=number(data.Level) or number(data.LevelRequirement) or 0,
+                        locked=data.Quest ~= nil or data.Requirements ~= nil or data.Event ~= nil}
+                end
+            end
+        end
+        local items = itemData.Items or itemData
+        for name, data in pairs(items) do
+            if #rows >= 700 then break end
+            if type(name) == "string" and type(data) == "table" and number(data.Price)
+                and not data.DEV and not data.Unpurchasable then
+                rows[#rows+1] = {name=name, kind="item", price=number(data.Price), level=0}
+            end
+        end
+        table.sort(rows, function(a,b) if a.kind ~= b.kind then return a.kind < b.kind end return a.name < b.name end)
+        D.catalogue = rows
+    end
+    local function key(name, down)
+        if D.keys[name] == down then return end
+        if down then
+            if not ctx.input then error("Boat input is unavailable") end
+            ctx.input:SendKeyEvent(true, Enum.KeyCode[name], false, game)
+            D.keys[name] = true
+        else
+            D.keys[name] = nil
+            if ctx.input then pcall(function() ctx.input:SendKeyEvent(false, Enum.KeyCode[name], false, game) end) end
+        end
+    end
+    function D.release()
+        for _, name in ipairs({"W","A","S","D"}) do key(name, false) end
+        local h = ctx.humanoid()
+        if h and ctx.root() and pilot and pilot.boarding then pcall(function() h:MoveTo(ctx.root().Position) end) end
+        pilot = nil
+    end
+    function D.stop()
+        D.generation = D.generation + 1
+        for name in pairs(D.modes) do D.modes[name] = false end
+        D.release()
+        ctx.fish(false)
+        D.status = "Stopped"
+    end
+    function D.destroy()
+        D.stop()
+        D.halted = true
+    end
+    local function request(item)
+        if D.halted or not ctx.alive() or D.pending then return false end
+        local cash = balance()
+        if not cash or not item or not number(item.price) or item.price <= 0 then
+            D.shopStatus = "Live price or balance unavailable"; return false
+        end
+        if cash - item.price < D.reserve then D.shopStatus = "Not enough C$ after reserve"; return false end
+        if item.kind == "Rod" and owned(item.name) then D.shopStatus = "Already owned"; return false end
+        if item.locked then D.shopStatus = "Quest/event requirements need verification"; return false end
+        if purchaseLocks[item.kind .. item.name] then D.shopStatus = "Already requested this session; check inventory"; return false end
+        local level = number(value(stats,"level")) or number(value(player:FindFirstChild("leaderstats"),"Level"))
+        if item.level and item.level > 0 and (not level or level < item.level) then D.shopStatus = "Level requirement not met"; return false end
+        local remote = at(RS, "events", "purchase")
+        if not remote or not remote:IsA("RemoteEvent") then D.shopStatus = "Purchase interface unavailable"; return false end
+        local ok, err = pcall(function()
+            -- Public four-argument purchase contract. Server validates availability and price.
+            remote:FireServer(item.name, item.kind, nil, 1)
+        end)
+        purchaseLocks[item.kind .. item.name] = true
+        if not ok then D.shopStatus = "Request failed: " .. tostring(err); return false end
+        D.pending = {item=item, at=os.clock(), cash=cash}
+        D.shopStatus = "Requested " .. item.name .. "; awaiting server"
+        return true
+    end
+    function D.buySelected(index)
+        return request(D.catalogue[index])
+    end
+    local function fishInInventory(name)
+        local result
+        local containers={}
+        if player.Character then containers[#containers+1]=player.Character end
+        local bag=player:FindFirstChildOfClass("Backpack")
+        if bag then containers[#containers+1]=bag end
+        for _, parent in ipairs(containers) do
+            if parent then
+                for _, child in ipairs(parent:GetChildren()) do
+                    if child:IsA("Tool") and normal(child.Name) == normal(name) then result = child end
+                end
+            end
+        end
+        return result
+    end
+    local function readQuests()
+        local found, seen = {}, {}
+        local function inspect(node)
+            if #found>=30 then return end
+            if not (node:IsA("TextLabel") or node:IsA("TextButton")) or not ctx.shown(node) then return end
+            local ancestor, isQuest = node, false
+            for _=1,8 do
+                if not ancestor then break end
+                if ancestor == ctx.gui() then return end
+                local name = normal(ancestor.Name)
+                if name:find("quest",1,true) or name:find("objective",1,true) then isQuest=true end
+                ancestor = ancestor.Parent
+            end
+            local text = tostring(node.Text or "")
+            if not isQuest or #text < 3 or seen[text] then return end
+            seen[text] = true
+            local objective = {text=text, status="unsupported", fish=nil}
+            local current, total = text:match("(%d+)%s*/%s*(%d+)")
+            if current and total and tonumber(total)>0 and tonumber(current)>=tonumber(total) then objective.status="ready" end
+            local cleaned = normal(text)
+            for species in pairs(fishData) do
+                if type(species)=="string" and #normal(species)>3 and cleaned:find(normal(species),1,true) then
+                    if not objective.fish or #species > #objective.fish then objective.fish=species end
+                end
+            end
+            if objective.fish and objective.status~="ready" then objective.status="catch" end
+            if cleaned:find("usingbait",1,true) then objective.bait=true; objective.status="bait required" end
+            if #found < 30 then found[#found+1]=objective end
+        end
+        walk(player:FindFirstChildOfClass("PlayerGui"), 2200, inspect)
+        D.quests = found
+        D.questStatus = #found == 0 and "No visible quest objectives" or (#found .. " quest text entries detected")
+    end
+    local function surfaceZones()
+        local zones = {}
+        walk(at(world,"zones","fishing"), 1800, function(node)
+            if node:IsA("BasePart") and node.Position.Y >= 110 and node.Position.Y <= 155 then
+                local n = normal(node.Name)
+                if not n:find("lava",1,true) and not n:find("brine",1,true) and not n:find("pond",1,true)
+                    and not n:find("cave",1,true) and not n:find("depth",1,true) and not n:find("pool",1,true) then
+                    zones[#zones+1] = {name=node.Name, position=node.Position, node=node}
+                end
+            end
+        end)
+        return zones
+    end
+    local function maxWeight()
+        local equipped = value(stats,"rod")
+        local data = equipped and rodData[equipped]
+        if not data then return nil end
+        local maximum = field(data,{"MaxKg","MaxWeight","MaxWeightKg","Strength"})
+        if maximum == math.huge or maximum == "inf" then return math.huge end
+        return number(maximum)
+    end
+    local function habitatMatches(data, zoneName)
+        local origin = field(data,{"From","Location","Locations"})
+        local zone = normal(zoneName)
+        local function match(name)
+            local place = normal(name)
+            return #place > 3 and (zone==place or zone:find(place,1,true)~=nil)
+        end
+        if type(origin)=="string" then return match(origin) end
+        if type(origin)=="table" then for _, place in pairs(origin) do if type(place)=="string" and match(place) then return true end end end
+        return false
+    end
+    local function selectZone(species)
+        local maximum = maxWeight()
+        if not maximum then D.status="Rod weight data unavailable; cannot rank fish"; return nil end
+        local best, bestScore = nil, -math.huge
+        for _, zone in ipairs(surfaceZones()) do
+            local prices = {}
+            for name, data in pairs(fishData) do
+                if type(data)=="table" and (not species or name==species) and habitatMatches(data,zone.name) then
+                    local weights = data.WeightPool
+                    local minimum = type(weights)=="table" and number(weights[1])
+                    -- Fisch WeightPool uses decagrams; displayed rod capacity is kilograms.
+                    local price = number(data.Price)
+                    if minimum and price and minimum/10 <= maximum and not data.UnpurchasableCatch
+                        and data.Rarity~="Trash" and not data.IsCrate and not data.Event then
+                        prices[#prices+1]={price=price,name=name}
+                    end
+                end
+            end
+            table.sort(prices,function(a,b) if a.price==b.price then return a.name<b.name end return a.price>b.price end)
+            local score, count = 0, math.min(3,#prices)
+            for i=1,count do score=score+prices[i].price end
+            if count>0 then score=score/count end
+            if count>0 and score>bestScore then bestScore=score;best=zone;best.fish=species or prices[1].name end
+        end
+        return best
+    end
+    local function waterPoint(zone)
+        local params=RaycastParams.new()
+        params.FilterType=Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances={at(world,"zones"),player.Character}
+        params.IgnoreWater=false
+        local p=zone.position
+        for _, offset in ipairs({{0,0},{40,0},{-40,0},{0,40},{0,-40},{80,0},{-80,0},{0,80},{0,-80}}) do
+            local hit=world:Raycast(Vector3.new(p.X+offset[1],180,p.Z+offset[2]),Vector3.new(0,-100,0),params)
+            if hit and hit.Material==Enum.Material.Water then return hit.Position end
+        end
+        return nil
+    end
+    function D.scan()
+        if scanBusy or D.halted then return end
+        scanBusy=true
+        D.status="Scanning live quest and equipment data"
+        task.spawn(function()
+            local ok, err=pcall(function()
+                playerData()
+                if not loaded then
+                    -- Require only known game-owned data modules, never downloaded scripts.
+                    fishData=library("fish"); rodData=library("rods"); itemData=library("items")
+                    loaded=next(fishData)~=nil and next(rodData)~=nil
+                end
+                refreshCatalogue(); readQuests()
+                if not D.halted then D.status=loaded and "Live catalogue loaded; modes are opt-in" or "Game data modules unavailable; automatic planning paused" end
+            end)
+            if not ok then D.status="Scan failed: "..tostring(err) end
+            scanBusy=false; D.lastScan=os.clock()
+        end)
+    end
+    local function nearestOwnedSeat()
+        local h, root=ctx.humanoid(),ctx.root()
+        if not h or not root then return nil end
+        local boats=at(world,"active","boats",player.Name)
+        local best, distance=nil,120
+        walk(boats,400,function(node)
+            if node:IsA("VehicleSeat") and (node.Occupant==nil or node.Occupant==h) then
+                local delta=(node.Position-root.Position).Magnitude
+                if delta<distance then best,distance=node,delta end
+            end
+        end)
+        return best
+    end
+    local function beginTrip(zone)
+        if pilot or not D.modes.autoSail then return false end
+        local h=ctx.humanoid()
+        local seat=nearestOwnedSeat()
+        if not seat then D.status="Spawn your boat nearby; no owned driver seat within 120 studs";return false end
+        local point=waterPoint(zone)
+        if not point then D.status="No confirmed surface water at "..zone.name;return false end
+        ctx.fish(false)
+        pilot={seat=seat,point=point,at=os.clock(),progressAt=os.clock(),last=seat.Position,boarding=true,zone=zone}
+        if h.SeatPart~=seat then h:MoveTo(seat.Position) end
+        D.status="Boarding owned boat for "..zone.name
+        return true
+    end
+    local function pilotTick()
+        local h,root=ctx.humanoid(),ctx.root()
+        if not pilot then return false end
+        local p=pilot
+        if not D.modes.autoSail or not h or h.Health<=0 or not root or not p.seat.Parent or os.clock()-p.at>240 then
+            D.release();D.modes.autoSail=false;D.status="Boat trip stopped: character, seat or timeout";return true
+        end
+        if h.SeatPart~=p.seat then
+            if not p.boarding or os.clock()-p.at>15 then D.release();D.modes.autoSail=false;D.status="Unable to board owned boat";return true end
+            if (p.seat.Position-root.Position).Magnitude<8 then p.seat:Sit(h) end
+            return true
+        end
+        p.boarding=false
+        local delta=p.point-p.seat.Position
+        local flat=Vector3.new(delta.X,0,delta.Z)
+        local distance=flat.Magnitude
+        if distance<32 then
+            D.release();D.modes.autoSail=false
+            D.status="Arrived at "..p.zone.name
+            local camera=world.CurrentCamera
+            if camera then camera.CFrame=CFrame.lookAt(camera.CFrame.Position,p.point) end
+            if D.modes.autoBest or D.modes.autoQuest then ctx.fish(true) end
+            return true
+        end
+        if (p.seat.Position-p.last).Magnitude>8 then p.last=p.seat.Position;p.progressAt=os.clock() end
+        if os.clock()-p.progressAt>12 then D.release();D.modes.autoSail=false;D.status="Boat stuck; stopped";return true end
+        local direction=flat.Unit
+        local right=p.seat.CFrame.RightVector
+        local forward=p.seat.CFrame.LookVector
+        local side=direction:Dot(right)
+        local ahead=direction:Dot(forward)
+        local params=RaycastParams.new()
+        params.FilterType=Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances={p.seat:FindFirstAncestorOfClass("Model"),player.Character,at(world,"zones")}
+        params.IgnoreWater=true
+        local obstacle=world:Raycast(p.seat.Position+Vector3.new(0,3,0),forward*60,params)
+        if obstacle and obstacle.Instance and obstacle.Instance.CanCollide then
+            key("W",false);key("S",false);key("A",false);key("D",false)
+            D.release();D.modes.autoSail=false;D.status="Obstacle ahead; boat stopped for manual routing";return true
+        end
+        key("A",side < -0.12 or (ahead<0 and side<=0));key("D",side>0.12 or (ahead<0 and side>0))
+        key("W",ahead>0.2);key("S",false)
+        D.status=string.format("Sailing to %s · %d studs",p.zone.name,math.floor(distance))
+        return true
+    end
+    local acceptedReplies={
+        ["sureicandothat"]=true,["whatis thequestion"]=true,["whatisthequestion"]=true,
+        ["prettyoften"]=true,["itwasgreat"]=true,["yeahthereitis"]=true,
+    }
+    local lastDialogue=-100
+    local function questDialogue()
+        local root=ctx.root()
+        if not root or os.clock()-lastDialogue<3 then return false end
+        local npcs=at(world,"world","npcs")
+        local nearby=nil
+        local known={angler=true,phineas=true,orc=true,agaric=true,wilson=true}
+        if npcs then
+            for _, npc in ipairs(npcs:GetChildren()) do
+                if known[normal(npc.Name)] then
+                    local part=npc:FindFirstChild("HumanoidRootPart") or npc:FindFirstChildWhichIsA("BasePart",true)
+                    if part and (part.Position-root.Position).Magnitude<12 then nearby=npc;break end
+                end
+            end
+        end
+        if not nearby then return false end
+        local activated=false
+        walk(player:FindFirstChildOfClass("PlayerGui"),1600,function(node)
+            if not D.modes.autoQuest or activated or not node:IsA("TextButton") or not ctx.shown(node) then return end
+            local ancestor=node.Parent
+            local dialogue=false
+            for _=1,6 do
+                if not ancestor then break end
+                if normal(ancestor.Name):find("dialog",1,true) then dialogue=true end
+                ancestor=ancestor.Parent
+            end
+            if not dialogue or not acceptedReplies[normal(node.Text)] then return end
+            if type(firesignal)=="function" then
+                firesignal(node.Activated);activated=true;lastDialogue=os.clock()
+                D.questStatus="Selected documented quest reply near "..nearby.Name.."; waiting for objective"
+            end
+        end)
+        if activated then return true end
+        local prompt=nearby:FindFirstChild("dialogprompt",true)
+        if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled and type(fireproximityprompt)=="function" then
+            fireproximityprompt(prompt);lastDialogue=os.clock()
+            D.questStatus="Opened "..nearby.Name.." dialogue"
+            return true
+        end
+        return false
+    end
+    function D.toggle(name,on)
+        if D.modes[name]==nil or D.halted then return end
+        D.modes[name]=on==true
+        if name=="autoSail" and not on then D.release() end
+        if name=="autoQuest" and not on then D.questStatus="Quest mode off" end
+        D.status="Mode updated"
+        if not loaded and on then D.scan() end
+    end
+    function D.tick()
+        if D.halted or not ctx.alive() then return end
+        if D.pending then
+            local p=D.pending
+            playerData()
+            if p.item.kind=="Rod" and owned(p.item.name) then D.shopStatus="Ownership confirmed: "..p.item.name;D.pending=nil
+            elseif os.clock()-p.at>10 then D.shopStatus="Purchase unconfirmed; check inventory (no retry)";D.pending=nil end
+        end
+        if pilotTick() then return end
+        if scanBusy then return end
+        if (D.modes.autoQuest or D.modes.autoBest or D.modes.autoBuy) and os.clock()-D.lastScan>15 then D.scan();return end
+        if not loaded then return end
+        if D.modes.autoBuy and not D.pending and os.clock()-D.lastBuy>30 then
+            playerData()
+            local ownedSet={}
+            if ownedRods then for _,r in ipairs(ownedRods:GetChildren()) do ownedSet[r.Name]=true end end
+            local level=number(value(stats,"level")) or number(value(player:FindFirstChild("leaderstats"),"Level"))
+            local selected=chooseRod(D.catalogue,ownedSet,balance(),D.reserve,level)
+            if selected then request(selected) else D.shopStatus="No verified affordable stat upgrade" end
+            D.lastBuy=os.clock()
+        end
+        if ctx.busy() then return end
+        if D.modes.autoQuest then
+            for _, quest in ipairs(D.quests) do
+                if quest.status=="catch" and quest.fish then
+                    if fishInInventory(quest.fish) then
+                        D.questStatus="Holding "..quest.fish.."; return to quest NPC for turn-in"
+                        local h=ctx.humanoid();local tool=fishInInventory(quest.fish)
+                        if h and tool then ctx.fish(false);h:EquipTool(tool);questDialogue() end
+                        return
+                    end
+                    local zone=selectZone(quest.fish)
+                    if zone then
+                        D.target=zone;D.targetFish=quest.fish
+                        D.questStatus="Catch "..quest.fish.." at "..zone.name
+                        local root=ctx.root()
+                        if root and (root.Position-zone.position).Magnitude<100 then ctx.fish(true)
+                        elseif D.modes.autoSail then beginTrip(zone)
+                        else D.status="Enable Auto Sail to reach quest fishing zone" end
+                    else D.questStatus="No reachable surface habitat mapped for "..quest.fish end
+                    return
+                end
+            end
+            if questDialogue() then return end
+            if #D.quests>0 then D.questStatus="Detected quest needs an unsupported objective or NPC interaction" end
+        end
+        if D.modes.autoBest then
+            local zone=selectZone()
+            if not zone then D.status="No live surface fishing zones could be ranked";return end
+            D.target=zone;D.targetFish=zone.fish
+            local root=ctx.root()
+            if root and (root.Position-zone.position).Magnitude<100 then
+                D.status="Fishing "..zone.name.." · top-value heuristic";ctx.fish(true)
+            elseif D.modes.autoSail then beginTrip(zone)
+            else D.status="Best mapped zone: "..zone.name.." · enable Auto Sail" end
+        end
+    end
+    D.balance=balance
+    D.testing={number=number,normal=normal,chooseRod=chooseRod,rodScore=rodScore,habitatMatches=habitatMatches}
+    return D
+end
+
+local director = createDirector({
+    storage=ReplicatedStorage, player=localPlayer, workspace=Workspace, input=VirtualInput,
+    alive=function() return state.alive end, root=rootPart, humanoid=humanoid, shown=isShown,
+    gui=function() return state.gui end,
+    busy=function() return state.stage=="casting" or state.stage=="waiting" or state.stage=="minigame" end,
+    fish=function(on) if state.armed~=on then setArmed(on) end end,
+})
+for _, row in ipairs({
+    {"autoQuest","Auto Quest","Q","Detect visible quests; supported steps"},
+    {"autoBest","Best Fish","B","Rank loaded surface fishing zones"},
+    {"autoSail","Auto Sail","N","Board and pilot your spawned boat"},
+    {"autoBuy","Auto Rod Upgrade","U","Buy affordable live stat upgrades"},
+}) do ROWS[#ROWS+1]=row; CFG[row[1]]=false end
 local function minimize()
 	local ui = state.ui
 	if not ui then return end
@@ -1067,6 +1588,7 @@ local actions = {
 	[Enum.KeyCode.F10] = function() probe() end,
 	[Enum.KeyCode.L] = sellAll,
 	[Enum.KeyCode.P] = sellHeld,
+    [Enum.KeyCode.V] = function() director.stop() end,
 }
 for _, row in ipairs(ROWS) do
 	local key = row[1]
@@ -1099,6 +1621,8 @@ local function setText(label, value)
 end
 
 local function refreshRows(ui)
+	ui = ui or state.ui
+	if not ui then return end
 	for key, sw in pairs(ui.switches) do
 		local on = CFG[key]
 		if sw.on ~= on then
@@ -1115,7 +1639,13 @@ end
 refreshUi = function()
 	local ui = state.ui
 	if not state.alive or not ui or ui.hidden then return end
-	refreshRows(ui)
+    for name, on in pairs(director.modes) do CFG[name]=on end
+    refreshRows(ui)
+    if ui.directorStatus then
+        setText(ui.directorStatus, director.status .. "\n" .. director.questStatus)
+        setText(ui.shopStatus, director.shopStatus)
+        ui.updateShop()
+    end
 	if ui.running ~= state.armed then
 		ui.running = state.armed
 		ui.mode.Text = state.armed and "Running" or "Paused"
@@ -1197,6 +1727,9 @@ function setOption(key, value)
 		CFG.bobberEsp = value
 		state.bobberAt = 0
 		if value then updateEsp() else clearEsp() end
+	elseif director.modes[key] ~= nil then
+		director.toggle(key, value)
+		CFG[key] = director.modes[key]
 	elseif key == "speed" then
 		CFG.speed = value
 		applySpeed()
@@ -1339,6 +1872,65 @@ local function buildGui()
 	end
 	toggles("AUTOMATION", 1, 3)
 	toggles("VISUALS & MOVEMENT", 4, 2)
+    toggles("QUESTS & PROGRESSION · BETA", 6, 4)
+    ui.directorStatus=label(body, "", GAP+2, y+5, inner-4, 56, 12, C.muted)
+    ui.directorStatus.TextWrapped=true
+    ui.directorStatus.TextYAlignment=Enum.TextYAlignment.Top
+    y=y+66
+    local function directButton(name,text,x,width,callback)
+        local obj=box(body,"TextButton",name,x,y,width,34,C.button,8)
+        obj.Text=""
+        label(obj,text,0,0,width,34,12,C.text,true,center)
+        track(obj.Activated:Connect(function() dispatch(callback) end))
+        return obj
+    end
+    directButton("ScanQuests","Scan quests & data",GAP,inner/2-5,function() director.scan() end)
+    directButton("StopDirector","Stop All [V]",GAP+inner/2+5,inner/2-5,function() director.stop() end)
+    y=y+40
+    heading("PORTABLE SHOP")
+    local search=box(body,"TextBox","ShopSearch",GAP,y,inner,32,C.button,6)
+    search.Font=Enum.Font.Gotham
+    search.TextSize=13
+    search.TextColor3=C.text
+    search.PlaceholderText="Search rods or equipment · scan first"
+    search.Text=""
+    search.ClearTextOnFocus=false
+    y=y+36
+    ui.shopItem=label(body,"Scan to load catalogue",GAP+2,y,inner-4,38,13,C.text)
+    ui.shopItem.TextWrapped=true
+    y=y+42
+    local selected, matches, lastFilter, lastCatalogue=1,{},nil,nil
+    ui.updateShop=function()
+        if lastFilter~=search.Text or lastCatalogue~=director.catalogue then
+            lastFilter,lastCatalogue=search.Text,director.catalogue
+            selected,matches=1,{}
+            for index,item in ipairs(director.catalogue) do
+                if contains(item.name,search.Text) then matches[#matches+1]=index end
+            end
+        end
+        local item=director.catalogue[matches[selected]]
+        setText(ui.shopItem,item and string.format("%d/%d · %s · C$%s",selected,#matches,item.name,tostring(item.price)) or "No matching live catalogue entries")
+    end
+    directButton("NextShopItem","Next item",GAP,inner/2-5,function()
+        if #matches>0 then selected=selected%#matches+1 end;ui.updateShop()
+    end)
+    directButton("BuyShopItem","Buy selected · 1",GAP+inner/2+5,inner/2-5,function()
+        if matches[selected] then director.buySelected(matches[selected]) end
+    end)
+    y=y+40
+    local reserves={500,2000,10000,0}
+    local reserveIndex=1
+    local reserveButton
+    reserveButton=directButton("Reserve","Keep C$500",GAP,inner/2-5,function()
+        reserveIndex=reserveIndex%#reserves+1
+        director.reserve=reserves[reserveIndex]
+        reserveButton.Label.Text="Keep C$"..director.reserve
+    end)
+    directButton("ShopScan","Refresh catalogue",GAP+inner/2+5,inner/2-5,function() director.scan() end)
+    y=y+40
+    ui.shopStatus=label(body,"",GAP+2,y,inner-4,45,12,C.muted)
+    ui.shopStatus.TextWrapped=true
+    y=y+49
 
 	local half = (inner-10)/2
 	local function action(name, text, key, second, danger)
@@ -1509,6 +2101,7 @@ end
 -- ======================================================================
 unload = function()
 	if not state.alive then return end
+	director.destroy()
 	state.alive = false
 	state.armed = false
 	CFG.autoFish = false
@@ -1543,6 +2136,17 @@ track(UserInputService.InputBegan:Connect(function(input, processed)
 	if action then dispatch(action) end
 end))
 
+local directorThread=task.spawn(function()
+    while state.alive do
+        local ok,err=pcall(director.tick)
+        if not ok then
+            director.stop()
+            director.status="Automation stopped: "..tostring(err)
+        end
+        task.wait(0.25)
+    end
+end)
+track(localPlayer.CharacterAdded:Connect(function() director.stop() end))
 local refreshAcc, espAcc, speedAcc = 0, 0, 0
 track(RunService.RenderStepped:Connect(function(dt)
 	if not state.alive then return end
@@ -1569,6 +2173,7 @@ applySpeed()
 refreshUi()
 
 local api = {
+	director = director,
 	CFG = CFG,
 	PATTERNS = PATTERNS,
 	state = state,

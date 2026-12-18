@@ -1,15 +1,15 @@
--- fisch bench kit v2.1 -- one file, input-sim only
+-- fisch bench kit v2.2 -- one file, input-sim only
 -- Roblox Fisch: place 16732694052, universe 5750914919
 -- No game remotes are fired. Cast, shake, reel and menu drag go through
 -- simulated mouse/keyboard input, same lane a desktop macro uses.
 --
 -- Menu: RightShift (toggle) | drag the header to move it
 --       F auto fish | G auto shake | H equip rod | J bobber ESP | K speed
---       F10 probe dump | End unload
+--       F10 probe dump | End or Terminate button unloads
 --
 -- Defaults: everything OFF at boot except Equip rod and Auto shake.
 
-local VERSION = "2.1"
+local VERSION = "2.2"
 local UNIVERSE_ID = 5750914919
 local PLACE_IDS = { [16732694052] = true }
 
@@ -1070,6 +1070,8 @@ function setOption(key, value)
 	refreshUi(false)
 end
 
+local unload
+
 local function buildGui()
 	if state.gui then return end
 	local parent = guiParent()
@@ -1093,7 +1095,7 @@ local function buildGui()
 
 	local panel = Instance.new("Frame")
 	panel.Name = "Panel"
-	panel.Size = UDim2.fromOffset(300, 272)
+	panel.Size = UDim2.fromOffset(300, 306)
 	panel.Position = UDim2.new(1, -18, 1, -18)
 	panel.AnchorPoint = Vector2.new(1, 1)
 	panel.BackgroundColor3 = Color3.fromRGB(9, 12, 17)
@@ -1129,7 +1131,7 @@ local function buildGui()
 	hint.TextSize = 10
 	hint.TextXAlignment = Enum.TextXAlignment.Left
 	hint.TextColor3 = Color3.fromRGB(105, 120, 140)
-	hint.Text = "drag header to move | RightShift | End unload"
+	hint.Text = "drag header to move | RightShift hide | End unload"
 	hint.Parent = panel
 
 	-- transparent drag handle over the header
@@ -1201,9 +1203,31 @@ local function buildGui()
 		rowMap[row.key] = btn
 	end
 
+	local termBtn = Instance.new("TextButton")
+	termBtn.Name = "Terminate"
+	termBtn.Size = UDim2.new(1, -20, 0, 26)
+	termBtn.Position = UDim2.fromOffset(10, 238)
+	termBtn.BackgroundColor3 = Color3.fromRGB(46, 18, 22)
+	termBtn.BackgroundTransparency = 0.05
+	termBtn.AutoButtonColor = false
+	termBtn.BorderSizePixel = 0
+	termBtn.Font = Enum.Font.Code
+	termBtn.TextSize = 12
+	termBtn.TextXAlignment = Enum.TextXAlignment.Left
+	termBtn.TextColor3 = Color3.fromRGB(255, 150, 150)
+	termBtn.Text = "  [X]  Terminate"
+	termBtn.Parent = panel
+	local termCorner = Instance.new("UICorner")
+	termCorner.CornerRadius = UDim.new(0, 6)
+	termCorner.Parent = termBtn
+	termBtn.MouseButton1Click:Connect(function()
+		log("terminate button pressed")
+		task.spawn(unload)
+	end)
+
 	local footer = Instance.new("TextLabel")
 	footer.Size = UDim2.new(1, -20, 0, 14)
-	footer.Position = UDim2.fromOffset(12, 250)
+	footer.Position = UDim2.fromOffset(12, 286)
 	footer.BackgroundTransparency = 1
 	footer.Font = Enum.Font.Code
 	footer.TextSize = 10
@@ -1219,6 +1243,7 @@ local function buildGui()
 		status = status,
 		stats = stats,
 		rows = rowMap,
+		terminate = termBtn,
 		hidden = false,
 	}
 	refreshUi(true)
@@ -1350,7 +1375,7 @@ end
 -- ======================================================================
 -- unload
 -- ======================================================================
-local function unload()
+unload = function()
 	if not state.alive then return end
 	state.alive = false
 	state.armed = false
